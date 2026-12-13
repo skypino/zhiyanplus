@@ -1,0 +1,13 @@
+# Target labels
+ bootloader
+# Source files and their labels
+/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/CMakeFiles/bootloader
+/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/CMakeFiles/bootloader.rule
+/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/CMakeFiles/bootloader-complete.rule
+/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-build.rule
+/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-configure.rule
+/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-download.rule
+/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-install.rule
+/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-mkdir.rule
+/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-patch.rule
+/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-update.rule

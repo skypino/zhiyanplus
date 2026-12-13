@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>知言 — 快捷键</title>
-  <link rel="stylesheet" href="style.css?v=zhiyan1" />
+  <title>知言 — 控制台</title>
+  <link rel="stylesheet" href="style.css?v=zhiyan3" />
 </head>
 <body>
   <div class="bg"></div>
@@ -21,6 +21,13 @@
       <p class="conn-hint">Chrome / Edge · 本机 <code>localhost</code> 或局域网 <strong>HTTPS</strong>（见 README）</p>
     </header>
 
+    <nav class="tabs" role="tablist" aria-label="功能导航">
+      <button type="button" class="tab is-active" role="tab" data-tab="keys" aria-selected="true">快捷键</button>
+      <button type="button" class="tab" role="tab" data-tab="ota" aria-selected="false">固件升级</button>
+      <button type="button" class="tab" role="tab" data-tab="debug" aria-selected="false">数据调试</button>
+    </nav>
+
+    <div class="tab-panel" data-panel="keys" role="tabpanel">
     <figure class="device-stage" aria-label="知言手持外观">
       <div class="vk" id="device">
         <div class="vk-shadow" aria-hidden="true"></div>
@@ -129,6 +136,87 @@
       </div>
     </section>
 
+    </div><!-- /keys -->
+
+    <div class="tab-panel" data-panel="ota" role="tabpanel" hidden>
+    <section class="panel panel-ota" aria-label="固件升级">
+      <div class="panel-head">
+        <h2 class="panel-title">固件升级</h2>
+        <p class="panel-sub">浏览器 → 接收端 → 手持端 · 4 KB 分块，逐块等 ACK，失败自动重发</p>
+      </div>
+      <p class="tip" id="otaTip">请先连接接收端。未连接时不能开始升级。</p>
+
+      <div class="ota-pick">
+        <label class="ota-file">
+          <input id="otaFile" type="file" accept=".bin" />
+          <span class="ota-file-btn">选择固件</span>
+          <span id="otaFileName" class="ota-file-name">未选择 .bin 文件</span>
+        </label>
+        <label class="ota-ver">
+          <span class="ota-ver-label">版本号</span>
+          <input id="otaVersion" type="number" min="0" max="4294967295" step="1" value="0" inputmode="numeric" />
+          <span class="ota-ver-hint">0 = 不指定</span>
+        </label>
+      </div>
+
+      <div class="ota-actions">
+        <button type="button" id="otaStart" class="primary" disabled>开始升级</button>
+        <button type="button" id="otaCancel" class="ghost" disabled>取消</button>
+      </div>
+
+      <div class="ota-progress">
+        <div class="ota-bar" id="otaBar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+             aria-valuenow="0" aria-label="升级进度">
+          <div class="ota-bar-fill" id="otaBarFill"></div>
+        </div>
+        <div class="ota-stats">
+          <span id="otaPercent" class="ota-pct">0%</span>
+          <span id="otaSpeed" class="ota-stat">0 KB/s</span>
+          <span id="otaEta" class="ota-stat">剩余 —</span>
+        </div>
+        <p class="ota-line" id="otaLine">等待选择固件</p>
+      </div>
+    </section>
+
+    </div><!-- /ota -->
+
+    <div class="tab-panel" data-panel="debug" role="tabpanel" hidden>
+    <section class="panel panel-debug" aria-label="数据调试">
+      <div class="panel-head">
+        <h2 class="panel-title">数据调试</h2>
+        <p class="panel-sub">接收端 → 浏览器 的原始串口数据。用来确认设备到底发了什么 —— 文本命令与 OTA 二进制帧分色显示。</p>
+      </div>
+
+      <div class="dbg-bar">
+        <button type="button" id="dbgPause" class="ghost">暂停</button>
+        <button type="button" id="dbgClear" class="ghost">清空</button>
+        <button type="button" id="dbgExport" class="ghost">导出</button>
+        <label class="dbg-check"><input type="checkbox" id="dbgAutoScroll" checked /> 自动滚动</label>
+        <label class="dbg-check"><input type="checkbox" id="dbgHex" /> 显示原始字节</label>
+        <label class="dbg-sel">
+          <span>过滤</span>
+          <select id="dbgFilter">
+            <option value="all">全部</option>
+            <option value="text">仅文本</option>
+            <option value="frame">仅二进制帧</option>
+            <option value="error">仅错误</option>
+          </select>
+        </label>
+      </div>
+
+      <p class="dbg-stat" id="dbgStat">未连接。连接接收端后这里会实时出现数据。</p>
+
+      <div class="dbg-log" id="dbgLog" role="log" aria-live="off"
+           aria-label="串口数据流"></div>
+
+      <p class="tip dbg-tip">
+        提示：<code>S=</code> 是状态、<code>A=</code> 是音频统计、<code>P=</code> 是配对信息；
+        <span class="dbg-tag dbg-tag-frame">FRAME</span> 是 OTA 二进制帧（ACK / STAT）。
+        升级卡住时先看这里有没有收到 ACK —— 没有 ACK 就是链路断了，不是浏览器的问题。
+      </p>
+    </section>
+    </div><!-- /debug -->
+
     <div class="dock-spacer" aria-hidden="true"></div>
   </main>
 
@@ -143,6 +231,6 @@
     </div>
   </footer>
 
-  <script src="app.js?v=zhiyan1"></script>
+  <script src="app.js?v=zhiyan3"></script>
 </body>
 </html>

@@ -1,22 +1,39 @@
+/*
+ * lcd.c —— ST7735S (160x80, SPI2) 面板驱动 + LVGL flush 适配
+ *
+ * 与旧版的差异:
+ *   1. 不再持有帧缓冲与 vk_ui 渲染逻辑 (UI 交给 LVGL 控件树);
+ *   2. 不再管背光 (backlight.c);
+ *   3. 刷屏从"整屏 80 次逐行事务"改为"脏矩形一次事务", 由 LVGL 双缓冲驱动。
+ *
+ * SPI 仍然是 26 MHz mode 0, 面板初始化序列逐字保留 (不同批次的屏对
+ * MADCTL/反色/GRAM 偏移很敏感, 见 board.h 的 LCD_PANEL_VARIANT)。
+ */
 #include "lcd.h"
 
 #include "board.h"
 
 #include "driver/gpio.h"
-#include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "lvgl.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static const char *TAG = "lcd";
 
+#define LCD_HOST        SPI2_HOST
+#define LCD_SPI_HZ      (26 * 1000 * 1000)
+#define LCD_STRIP_LINES 20 /* 双缓冲每块 160x20 RGB565 = 6400 B */
+
 static spi_device_handle_t s_spi;
-static uint16_t s_fb[VK_LCD_W * VK_LCD_H];
-static vk_ui_model_t s_last;
-static int s_have_last;
+static lv_display_t *s_disp;
+
+static uint8_t s_buf1[VK_LCD_W * LCD_STRIP_LINES * 2] __attribute__((aligned(4)));
+static uint8_t s_buf2[VK_LCD_W * LCD_STRIP_LINES * 2] __attribute__((aligned(4)));
 
 static void lcd_cmd(uint8_t cmd)
 {
@@ -67,10 +84,34 @@ static void lcd_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
     lcd_cmd(0x2C);
 }
 
-void lcd_set_backlight(uint8_t duty)
+/*
+ * LVGL 刷新回调。
+ *   · LVGL 的 RGB565 是小端序 (uint16 原生), ST7735 要 MSB first → 逐像素交换;
+ *   · 只在 UI 任务里执行, 因此不需要总线锁;
+ *   · 同步发送 (单块 ≤ 6.4KB, 26MHz 约 2ms; SPI 驱动内部对 DMA 能力缓冲走 DMA), 发完立即 flush_ready。
+ *     用 PARTIAL + 双缓冲已经消除了整屏撕裂, 再上异步 DMA 的收益不足以
+ *     抵消在没有硬件的情况下无法验证 ISR 回调的风险。
+ */
+static void lcd_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
-    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
-    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+    int32_t w = lv_area_get_width(area);
+    int32_t h = lv_area_get_height(area);
+
+    uint16_t *p = (uint16_t *)px_map;
+    for (int32_t i = 0; i < w * h; i++) {
+        p[i] = (uint16_t)((p[i] >> 8) | (p[i] << 8));
+    }
+
+    lcd_window((uint16_t)area->x1, (uint16_t)area->y1, (uint16_t)area->x2, (uint16_t)area->y2);
+
+    spi_transaction_t t = {
+        .length = (size_t)w * (size_t)h * 16,
+        .tx_buffer = px_map,
+    };
+    gpio_set_level(PIN_LCD_DC, 1);
+    spi_device_polling_transmit(s_spi, &t);
+
+    lv_display_flush_ready(disp);
 }
 
 void lcd_init(void)
@@ -83,7 +124,7 @@ void lcd_init(void)
         .intr_type = GPIO_INTR_DISABLE,
     };
     gpio_config(&pwr);
-    gpio_set_level(PIN_DISP_PWR_EN, 0); /* enable */
+    gpio_set_level(PIN_DISP_PWR_EN, 0); /* active low enable */
     gpio_set_level(PIN_LCD_RST, 0);
     vTaskDelay(pdMS_TO_TICKS(20));
     gpio_set_level(PIN_LCD_RST, 1);
@@ -97,34 +138,16 @@ void lcd_init(void)
         .quadhd_io_num = -1,
         .max_transfer_sz = VK_LCD_W * VK_LCD_H * 2 + 8,
     };
-    ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO));
+    ESP_ERROR_CHECK(spi_bus_initialize(LCD_HOST, &bus, SPI_DMA_CH_AUTO));
 
     spi_device_interface_config_t dev = {
-        .clock_speed_hz = 26 * 1000 * 1000,
+        .clock_speed_hz = LCD_SPI_HZ,
         .mode = 0,
         .spics_io_num = PIN_LCD_CS,
         .queue_size = 1,
         .flags = SPI_DEVICE_NO_DUMMY,
     };
-    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &dev, &s_spi));
-
-    ledc_timer_config_t tmr = {
-        .speed_mode = LEDC_LOW_SPEED_MODE,
-        .duty_resolution = LEDC_TIMER_8_BIT,
-        .timer_num = LEDC_TIMER_0,
-        .freq_hz = 5000,
-        .clk_cfg = LEDC_AUTO_CLK,
-    };
-    ledc_timer_config(&tmr);
-    ledc_channel_config_t ch = {
-        .gpio_num = PIN_LCD_BLK,
-        .speed_mode = LEDC_LOW_SPEED_MODE,
-        .channel = LEDC_CHANNEL_0,
-        .timer_sel = LEDC_TIMER_0,
-        .duty = 0,
-        .hpoint = 0,
-    };
-    ledc_channel_config(&ch);
+    ESP_ERROR_CHECK(spi_bus_add_device(LCD_HOST, &dev, &s_spi));
 
     /* ST7735S mini 80x160 init (Adafruit-style). */
     lcd_cmd(0x01);
@@ -170,7 +193,7 @@ void lcd_init(void)
     lcd_cmd(0x3A);
     lcd_data8(0x05);
 #if LCD_INVERT
-    lcd_cmd(0x21); /* INVON — some IPS need this; others wash out if set */
+    lcd_cmd(0x21); /* INVON */
 #else
     lcd_cmd(0x20); /* INVOFF */
 #endif
@@ -178,34 +201,21 @@ void lcd_init(void)
     lcd_cmd(0x29);
     vTaskDelay(pdMS_TO_TICKS(20));
 
-    lcd_set_backlight(LCD_BL_DUTY);
-    memset(&s_last, 0, sizeof(s_last));
-    s_have_last = 0;
-    ESP_LOGI(TAG, "ready %dx%d bl=%u", VK_LCD_W, VK_LCD_H, LCD_BL_DUTY);
+    ESP_LOGI(TAG, "panel ready %dx%d", VK_LCD_W, VK_LCD_H);
 }
 
-void lcd_flush(const uint16_t *fb)
+void lcd_lvgl_init(void)
 {
-    lcd_window(0, 0, VK_LCD_W - 1, VK_LCD_H - 1);
-    /* SPI wants big-endian RGB565 */
-    static uint16_t line[VK_LCD_W];
-    for (int y = 0; y < VK_LCD_H; y++) {
-        const uint16_t *src = fb + y * VK_LCD_W;
-        for (int x = 0; x < VK_LCD_W; x++) {
-            uint16_t c = src[x];
-            line[x] = (uint16_t)((c >> 8) | (c << 8));
-        }
-        lcd_data(line, sizeof(line));
+    s_disp = lv_display_create(VK_LCD_W, VK_LCD_H);
+    if (s_disp == NULL) {
+        /* 没有 display 对象 = 永远黑屏, 明确失败比静默崩溃好定位。 */
+        ESP_LOGE(TAG, "lv_display_create failed");
+        abort();
     }
-}
-
-void lcd_show(const vk_ui_model_t *m)
-{
-    if (s_have_last && memcmp(&s_last, m, sizeof(*m)) == 0) {
-        return;
-    }
-    vk_ui_render(s_fb, m);
-    lcd_flush(s_fb);
-    s_last = *m;
-    s_have_last = 1;
+    lv_display_set_color_format(s_disp, LV_COLOR_FORMAT_RGB565);
+    lv_display_set_buffers(s_disp, s_buf1, s_buf2, sizeof(s_buf1),
+                           LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lv_display_set_flush_cb(s_disp, lcd_flush_cb);
+    ESP_LOGI(TAG, "lvgl display %dx%d, %d-line double buffer",
+             VK_LCD_W, VK_LCD_H, LCD_STRIP_LINES);
 }

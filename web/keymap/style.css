@@ -493,7 +493,8 @@ button.recording {
   font-size: 0.8rem;
 }
 
-.panel-compose .tip {
+.panel-compose .tip,
+.panel-ota .tip {
   margin: 0 0 14px;
   padding: 10px 12px;
   border-radius: 10px;
@@ -627,4 +628,313 @@ button.recording {
 @media (max-width: 560px) {
   .log { white-space: normal; }
   .dock-spacer { height: 120px; }
+}
+
+/* —— 固件升级（OTA） ——
+   沿用面板的边框/圆角/配色变量，只新增文件选择、进度条、统计行三类元素 */
+.ota-pick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+}
+/* 原生 file input 样式不可控，藏起来（但仍可聚焦/可点），用 label 当按钮 */
+.ota-file {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  cursor: pointer;
+}
+.ota-file input[type="file"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+.ota-file-btn {
+  flex: 0 0 auto;
+  padding: 9px 14px;
+  border: 1px solid var(--dim);
+  border-radius: 8px;
+  background: var(--bg1);
+  color: var(--ink);
+  transition: border-color 0.15s, color 0.15s;
+}
+.ota-file:hover .ota-file-btn {
+  border-color: var(--warm);
+  color: var(--warm);
+}
+.ota-file input[type="file"]:focus-visible + .ota-file-btn {
+  border-color: rgba(220, 180, 140, 0.55);
+  box-shadow: 0 0 0 2px rgba(220, 180, 140, 0.2);
+}
+.ota-file input[type="file"]:disabled + .ota-file-btn {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.ota-file-name {
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.84rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  word-break: break-all;
+}
+.ota-file.has-file .ota-file-name { color: var(--sage); }
+
+.ota-ver {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.ota-ver-label {
+  color: var(--muted);
+  font-size: 0.78rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.ota-ver input {
+  width: 8.5rem;
+  font: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9rem;
+  color: var(--ink);
+  background: rgba(10, 11, 14, 0.55);
+  border: 1px solid var(--dim);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.ota-ver input:focus {
+  outline: none;
+  border-color: rgba(220, 180, 140, 0.55);
+}
+.ota-ver-hint {
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.ota-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.ota-progress {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.ota-bar {
+  height: 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(10, 11, 14, 0.6);
+  overflow: hidden;
+}
+.ota-bar-fill {
+  width: 0;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #6d5f4c, var(--warm));
+  transition: width 0.18s ease;
+}
+.ota-progress .ota-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-top: 8px;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+.ota-pct {
+  min-width: 3.2rem;
+  color: var(--warm);
+}
+.ota-stat { color: var(--muted); }
+.ota-line {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  word-break: break-word;
+}
+.ota-line.error { color: var(--clay); }
+.ota-line.ok { color: var(--sage); }
+/* 完成/失败后进度条换色，状态一眼可辨 */
+.ota-progress.done .ota-bar-fill { background: linear-gradient(90deg, #4e8a67, var(--sage)); }
+
+/* ============================================================
+   功能导航栏
+   ============================================================
+   为什么用 sticky: 页面很长（三键映射 / 组合 / 升级 / 调试），
+   滚到底部想切页时不用再滚回顶部。 */
+.tabs {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  gap: 4px;
+  margin: 18px auto 0;
+  padding: 6px;
+  max-width: 920px; /* 与 main 对齐 */
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg1) 92%, transparent);
+  backdrop-filter: blur(12px);
+}
+.tab {
+  flex: 1;
+  padding: 9px 14px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.92rem;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: background 0.16s, color 0.16s;
+}
+.tab:hover { color: var(--ink); background: rgba(232, 228, 220, 0.05); }
+.tab.is-active {
+  color: var(--bg0);
+  background: linear-gradient(180deg, #e6d3b8, var(--warm));
+  font-weight: 600;
+}
+.tab:focus-visible { outline: 2px solid var(--warm); outline-offset: 2px; }
+
+/* 面板切换：hidden 由 JS 控制，这里只负责进场动画 */
+.tab-panel[hidden] { display: none; }
+.tab-panel { animation: tabIn 0.18s ease-out; }
+@keyframes tabIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tab-panel { animation: none; }
+}
+
+/* ============================================================
+   数据调试页
+   ============================================================ */
+.dbg-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 14px 0 10px;
+}
+.dbg-bar button { padding: 6px 12px; font-size: 0.85rem; }
+.dbg-check,
+.dbg-sel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 0.85rem;
+  cursor: pointer;
+  user-select: none;
+}
+.dbg-check input { accent-color: var(--warm); cursor: pointer; }
+.dbg-sel select {
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg0);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.dbg-stat {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.dbg-stat .on { color: var(--sage); }
+.dbg-stat .err { color: var(--clay); }
+.dbg-stat .warn { color: var(--warm); }
+
+/* 日志区：等宽、深底、可滚、限高。
+   限高是为了不让上千行把整页顶长 —— 调试时更需要"看得清"而不是"看得多"。 */
+.dbg-log {
+  height: min(56vh, 520px);
+  overflow-y: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #08090c;
+  font-family: ui-monospace, SFMono-Regular, Menlo, "Cascadia Code", monospace;
+  font-size: 0.8rem;
+  line-height: 1.55;
+  scrollbar-width: thin;
+  scrollbar-color: var(--dim) transparent;
+}
+.dbg-log::-webkit-scrollbar { width: 10px; }
+.dbg-log::-webkit-scrollbar-thumb {
+  background: var(--dim);
+  border-radius: 10px;
+  border: 3px solid #08090c;
+}
+.dbg-empty {
+  color: var(--dim);
+  font-style: italic;
+}
+
+.dbg-row {
+  display: flex;
+  gap: 8px;
+  padding: 1px 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.dbg-row:hover { background: rgba(232, 228, 220, 0.04); }
+.dbg-ts {
+  flex: none;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.dbg-tag {
+  flex: none;
+  min-width: 3.6rem;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 0.72rem;
+  text-align: center;
+  user-select: none;
+}
+.dbg-tag-text  { background: rgba(126, 196, 154, 0.16); color: var(--sage); }
+.dbg-tag-frame { background: rgba(220, 180, 140, 0.16); color: var(--warm); }
+.dbg-tag-error { background: rgba(216, 120, 108, 0.18); color: var(--clay); }
+.dbg-tag-info  { background: rgba(139, 144, 154, 0.16); color: var(--muted); }
+
+.dbg-body { flex: 1; min-width: 0; }
+.dbg-body .dbg-hex {
+  display: block;
+  margin-top: 1px;
+  color: #5c6270;
+  font-size: 0.74rem;
+  letter-spacing: 0.04em;
+}
+.dbg-row.is-error .dbg-body { color: var(--clay); }
+.dbg-row.is-frame .dbg-body { color: var(--warm); }
+
+.dbg-tip { margin-top: 12px; }
+.dbg-tip .dbg-tag { display: inline-block; padding: 0 5px; border-radius: 4px; }
+
+/* 小屏：导航栏换行、调试工具条竖排，避免横向挤压 */
+@media (max-width: 560px) {
+  .tabs { gap: 2px; padding: 4px; }
+  .tab { padding: 8px 6px; font-size: 0.85rem; }
+  .dbg-bar { gap: 6px 10px; }
+  .dbg-bar button { flex: 1 1 auto; }
+  .dbg-log { height: min(48vh, 400px); font-size: 0.75rem; }
+  .dbg-tag { min-width: 3rem; font-size: 0.68rem; }
 }

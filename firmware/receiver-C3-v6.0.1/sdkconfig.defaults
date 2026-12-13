@@ -1,0 +1,61 @@
+# vibe_receiver_c3 -- ESP32-C3FN4 (Super Mini, 4 MB flash, no PSRAM)
+#
+# Same environment as ../handheld: native ESP-IDF v6.0.1, idf.py, no PlatformIO.
+#   idf.py set-target esp32c3 && idf.py build
+#
+# ASCII only. idf.py on a Chinese Windows console decodes subprocess output with
+# the system ANSI codepage, so non-ASCII here looks like a broken toolchain
+# (see ../handheld/WINDOWS_BUILD.md section 5).
+
+# ---- target ---------------------------------------------------------------
+CONFIG_IDF_TARGET="esp32c3"
+
+# ---- flash: on-module 4 MB, QIO @80 MHz ----------------------------------
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+# ---- partition table: same 3 MB factory layout as handheld ---------------
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# ---- CPU / FreeRTOS ------------------------------------------------------
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# ---- console: UART0 @115200 (TX GPIO21 / RX GPIO20) ---------------------
+# Logs go to UART0 exactly like the S3 receiver did. USB-Serial/JTAG is kept
+# free for the CDC command channel (main/host_link.c), so it can never fight
+# the console for the same peripheral.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG is not set
+# CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG is not set
+
+# ---- USB-Serial/JTAG must stay powered: it is the CDC command channel ----
+# The S3 receiver did the exact opposite (USJ off, so TinyUSB could own the
+# USB PHY). On the C3 there is no TinyUSB at all, so USJ is the only USB we
+# have: keep its clock/pad enabled or the driver never enumerates.
+CONFIG_USJ_ENABLE_USB_SERIAL_JTAG=y
+
+# ---- WiFi / ESP-NOW ------------------------------------------------------
+# No AP mode needed: the receiver is an ESP-NOW station only.
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+# Required for ESP-NOW power save while not joined to an AP (eco mode).
+CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y
+
+# ---- BLE HID keyboard: replaces the S3 USB OTG HID interface -------------
+# The C3 has no USB OTG peripheral, so the PC/phone is served over BLE HID.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=y
+CONFIG_BT_BLE_ENABLED=y
+# C3 defaults this to n; esp_hid needs BLE 4.2 feature set.
+CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y
+CONFIG_BT_GATTS_ENABLE=y
+CONFIG_BT_BLE_SMP_ENABLE=y
+
+# ---- WiFi + BLE share one 2.4 GHz radio on a single core -----------------
+CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y

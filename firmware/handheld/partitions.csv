@@ -1,5 +1,19 @@
-# App layout fits in 4MB; same table for 4/8/16MB modules. Pick flash env in docs/flashing.md §4.0.
-# Name,   Type, SubType, Offset,  Size, Flags
-nvs,      data, nvs,     0x9000,  0x6000,
-phy_init, data, phy,     0xf000,  0x1000,
-factory,  app,  factory, 0x10000, 0x300000,
+# 知言 handheld — 8 MB flash, 支持 OTA 双分区
+#
+# 为什么从 "只有 factory" 改成 ota_0/ota_1:
+#   esp_ota_begin() 需要一个"不是当前运行分区"的 app 分区来写入。
+#   只有 factory 时无处可写, OTA 根本无法开始。
+#   换成 ota_0/ota_1 后, 运行在 ota_0 时把新固件写进 ota_1, 反之亦然。
+#
+# 布局 (8 MB = 0x800000, 本表用到 0x620000, 余约 1.9 MB):
+#   nvs/otadata/phy_init 为元数据, 两个 3 MB 的 app 分区各放一版固件
+#
+# ⚠️ 改分区表后**必须先用串口完整烧录一次** (idf.py flash),
+#    之后才能走无线 OTA。这是硬件层的一次性动作, 无法跳过。
+#
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x6000,
+otadata,  data, ota,     0xf000,   0x2000,
+phy_init, data, phy,     0x11000,  0x1000,
+ota_0,    app,  ota_0,   0x20000,  0x300000,
+ota_1,    app,  ota_1,   0x320000, 0x300000,

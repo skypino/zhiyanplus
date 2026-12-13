@@ -1,0 +1,15 @@
+Command: cmake -G Ninja -B E:\myproject\ESP32\zhiyan\zhiyan\firmware\receiver-V6.0.1\build-linux -DPYTHON_DEPS_CHECKED=1 -DPYTHON=C:\Espressif\tools\python\v6.0.1\venv\Scripts\python.exe -DESP_PLATFORM=1 -DCCACHE_ENABLE=True E:\myproject\ESP32\zhiyan\zhiyan\firmware\receiver-V6.0.1
+-- IDF_TARGET is not set, guessed 'esp32s3' from sdkconfig 'E:/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/sdkconfig'
+-- Found Git: D:/Program Files/Git/cmd/git.exe (found version "2.42.0.windows.1")
+-- Component directory D:/ProgramFiles/ESP/v6.0.1/esp-idf/components/mqtt does not contain a CMakeLists.txt file. No component will be added
+-- Minimal build - OFF
+-- ccache will be used for faster recompilation
+-- The C compiler identification is GNU 15.2.0
+-- The CXX compiler identification is GNU 15.2.0
+-- The ASM compiler identification is GNU
+-- Found assembler: C:/Espressif/tools/xtensa-esp-elf/esp-15.2.0_20251204/xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc.exe
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - failed
+-- Check for working C compiler: C:/Espressif/tools/xtensa-esp-elf/esp-15.2.0_20251204/xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc.exe
+-- Check for working C compiler: C:/Espressif/tools/xtensa-esp-elf/esp-15.2.0_20251204/xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc.exe - broken
+-- Configuring incomplete, errors occurred!

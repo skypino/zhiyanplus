@@ -1,0 +1,15 @@
+## IDF Component Manager manifest — ESP-IDF v6.0.1
+##
+## This project keeps the raw espressif/tinyusb device stack (tusb_init() +
+## application-owned tusb_config.h), exactly like the PlatformIO build did.
+## ESP-IDF v6 removed its bundled `tinyusb` wrapper component, so the stack now
+## has to be pulled from the registry by name. espressif/esp_tinyusb (v2) is
+## deliberately NOT used: it installs its own tusb_config.h and its own
+## device/configuration descriptors, which would replace this project's UAC1
+## microphone descriptor set.
+dependencies:
+  idf: ">=6.0.0"
+  espressif/tinyusb: "^0.21.0"
+  ## led_strip v3 speaks the new RMT driver; v2 used the legacy RMT driver that
+  ## ESP-IDF v6 removed from esp_driver_rmt.
+  espressif/led_strip: "^3.1.1"

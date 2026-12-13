@@ -2,7 +2,9 @@
 
 #include "battery_hw.h"
 #include "buttons.h"
-#include "lcd.h"
+#include "idle_monitor.h"
+#include "power/power_state.h"
+#include "ui_task.h"
 
 #include "vk_keys.h"
 #include "vk_ui.h"
@@ -31,7 +33,7 @@ static const char *TAG = "ble_media";
 #define HID_KEY_ARROW_UP   0x52
 
 static esp_hidd_dev_t *s_hid;
-static bool s_connected;
+static volatile bool s_connected; /* BT 回调写, 主循环读 */
 static battery_sample_t s_bat;
 static vk_ui_mode_t s_hold = VK_UI_IDLE;
 
@@ -178,6 +180,9 @@ static void handle_events(uint8_t ev)
 
 void ble_media_run(void)
 {
+    /* 记录通道: 深度睡眠唤醒后据此直接回到 BLE 媒体遥控。 */
+    power_state_set_mode(POWER_MODE_BLE);
+
     vk_keys_t keys;
     vk_keys_init(&keys);
     s_bat = battery_hw_read();
@@ -189,7 +194,7 @@ void ble_media_run(void)
         .chg_full = s_bat.done && !s_bat.charging,
         .linked = 0,
     };
-    lcd_show(&boot);
+    ui_task_post_model(&boot);
 
     ESP_ERROR_CHECK(esp_hid_gap_init(HIDD_BLE_MODE));
     ESP_ERROR_CHECK(esp_hid_ble_gap_adv_init(ESP_HID_APPEARANCE_KEYBOARD, s_hid_cfg.device_name));
@@ -198,21 +203,31 @@ void ble_media_run(void)
 #endif
     ESP_ERROR_CHECK(esp_hidd_dev_init(&s_hid_cfg, ESP_HID_TRANSPORT_BLE, on_hidd, &s_hid));
 
-    ESP_LOGI(TAG, "知言 BLE keyboard — Up / Space / Down");
+    /*
+     * 本通道只做 HID 键盘, 不做音频。
+     *
+     * ESP32-S3 没有经典蓝牙 (soc_caps.h 无 SOC_BT_CLASSIC_SUPPORTED) 也没有
+     * LE Audio 的 ISO 通道, 因此无法被手机识别为蓝牙麦克风。
+     * 语音走 ESP-NOW -> USB 接收棒 (电脑识别为 USB 麦克风) 那条主通道。
+     * 决策记录见 main/BLE_AUDIO.md。
+     */
+    ESP_LOGI(TAG, "知言 BLE keyboard — Up / Space / Down (audio: USB receiver only)");
 
     uint32_t last_bat = 0;
     while (true) {
         uint32_t t = now_ms();
         uint8_t ev = vk_keys_feed(&keys, buttons_raw_mask(), t);
         if (ev) {
+            idle_note_activity();
             handle_events(ev);
         }
         if ((t - last_bat) > 2000) {
             last_bat = t;
             s_bat = battery_hw_read();
         }
+
         vk_ui_model_t ui = make_ui();
-        lcd_show(&ui);
+        ui_task_post_model(&ui);
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }

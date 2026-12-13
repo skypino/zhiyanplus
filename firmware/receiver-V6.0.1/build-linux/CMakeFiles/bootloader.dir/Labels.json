@@ -1,0 +1,43 @@
+{
+	"sources" : 
+	[
+		{
+			"file" : "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/CMakeFiles/bootloader"
+		},
+		{
+			"file" : "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/CMakeFiles/bootloader.rule"
+		},
+		{
+			"file" : "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/CMakeFiles/bootloader-complete.rule"
+		},
+		{
+			"file" : "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-build.rule"
+		},
+		{
+			"file" : "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-configure.rule"
+		},
+		{
+			"file" : "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-download.rule"
+		},
+		{
+			"file" : "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-install.rule"
+		},
+		{
+			"file" : "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-mkdir.rule"
+		},
+		{
+			"file" : "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-patch.rule"
+		},
+		{
+			"file" : "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/bootloader-prefix/src/bootloader-stamp/bootloader-update.rule"
+		}
+	],
+	"target" : 
+	{
+		"labels" : 
+		[
+			"bootloader"
+		],
+		"name" : "bootloader"
+	}
+}

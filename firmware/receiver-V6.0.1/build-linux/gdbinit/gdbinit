@@ -1,0 +1,2 @@
+source /mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/gdbinit/symbols
+source /mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/gdbinit/connect

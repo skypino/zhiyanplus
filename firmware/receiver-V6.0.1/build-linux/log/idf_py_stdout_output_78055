@@ -1,0 +1,25 @@
+Command: ninja size
+[0/1] cd /mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux && /root/.espressif/tools/cmake/4.0.3/bin/cmake -D "IDF_SIZE_TOOL=/root/.espressif/python_env/idf6.0_py3.12_env/bin/python;-m;esp_idf_size" -D MAP_FILE=/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/vibe_receiver.map -D OUTPUT_JSON= -P /root/esp/esp-idf/tools/cmake/run_size_tool.cmake
+Memory Type Usage Summary
+┏━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┓
+┃ Memory            ┃              ┃          ┃                ┃               ┃
+┃ Type/Section      ┃ Used [bytes] ┃ Used [%] ┃ Remain [bytes] ┃ Total [bytes] ┃
+┡━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━┩
+│ Flash Code        │       561194 │          │                │               │
+│    .text          │       561194 │          │                │               │
+│ Flash Data        │       119740 │          │                │               │
+│    .rodata        │       119468 │          │                │               │
+│    .appdesc       │          256 │          │                │               │
+│    .tdata         │           16 │          │                │               │
+│ DIRAM             │       116333 │    34.04 │         225427 │        341760 │
+│    .text          │        69071 │    20.21 │                │               │
+│    .bss           │        26136 │     7.65 │                │               │
+│    .data          │        21126 │     6.18 │                │               │
+│ IRAM              │        16384 │    100.0 │              0 │         16384 │
+│    .text          │        15356 │    93.73 │                │               │
+│    .vectors       │         1028 │     6.27 │                │               │
+│ RTC SLOW          │           36 │     0.44 │           8156 │          8192 │
+│    .force_slow    │           36 │     0.44 │                │               │
+│ RTC FAST          │           24 │     0.29 │           8168 │          8192 │
+│    .rtc_reserved  │           24 │     0.29 │                │               │
+└───────────────────┴──────────────┴──────────┴────────────────┴───────────────┘

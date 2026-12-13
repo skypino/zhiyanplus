@@ -1,0 +1,48 @@
+# vibe_receiver — ESP32-S3 SuperMini (4 MB flash, no PSRAM), native ESP-IDF v6.0.1
+#
+# Same environment as ../handheld and ../receiver-C3 (idf.py, no PlatformIO).
+# ASCII only: idf.py on a Chinese Windows console decodes subprocess output with
+# the system ANSI codepage, so non-ASCII here looks like a broken toolchain.
+
+# ---- target ---------------------------------------------------------------
+CONFIG_IDF_TARGET="esp32s3"
+
+# ---- flash: on-module 4 MB, QIO @80 MHz ----------------------------------
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+# ---- partition table: same 3 MB factory layout as handheld ---------------
+# The TinyUSB + WiFi + audio firmware does not fit the 1 MB single-app table.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# ---- CPU / FreeRTOS ------------------------------------------------------
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# ---- console: UART0 @115200 (OTG port stays free for TinyUSB) ------------
+# Logs go to UART0 exactly like the PlatformIO build did; the USB-OTG port is
+# the HID/CDC/UAC device, so it must never also be the console.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+# Secondary console must NOT be USB-Serial/JTAG -- it selects the USJ PHY and
+# keeps the shared USB PHY away from TinyUSB OTG (CDC/HID never enumerates).
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG is not set
+# CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED is not set
+CONFIG_USJ_ENABLE_USB_SERIAL_JTAG=n
+
+# ---- WiFi / ESP-NOW ------------------------------------------------------
+# No AP mode needed: the receiver is an ESP-NOW station only.
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+# Required for ESP-NOW power save while not joined to an AP (eco mode).
+CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y
+
+# ---- TinyUSB device: HID + CDC + UAC microphone --------------------------
+# There is no TinyUSB Kconfig here on purpose: the device stack comes straight
+# from the espressif/tinyusb managed component and its whole class set is
+# declared in main/usb/tusb_config.h, which this project hands to the tinyusb
+# target (see main/CMakeLists.txt).

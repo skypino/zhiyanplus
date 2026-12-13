@@ -1,0 +1,1 @@
+Command: cmake -G Ninja -B E:\myproject\ESP32\zhiyan\zhiyan\firmware\receiver-V6.0.1\build-linux -DPYTHON_DEPS_CHECKED=1 -DPYTHON=C:\Espressif\tools\python\v6.0.1\venv\Scripts\python.exe -DESP_PLATFORM=1 -DCCACHE_ENABLE=True E:\myproject\ESP32\zhiyan\zhiyan\firmware\receiver-V6.0.1

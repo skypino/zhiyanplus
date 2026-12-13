@@ -1,0 +1,30 @@
+Command: cmake -G Ninja -B E:\myproject\ESP32\zhiyan\zhiyan\firmware\receiver-V6.0.1\build-linux -DPYTHON_DEPS_CHECKED=1 -DPYTHON=C:\Espressif\tools\python\v6.0.1\venv\Scripts\python.exe -DESP_PLATFORM=1 -DCCACHE_ENABLE=True E:\myproject\ESP32\zhiyan\zhiyan\firmware\receiver-V6.0.1
+CMake Error at C:/Espressif/tools/cmake/4.0.3/share/cmake-4.0/Modules/CMakeTestCCompiler.cmake:67 (message):
+  The C compiler
+
+    "C:/Espressif/tools/xtensa-esp-elf/esp-15.2.0_20251204/xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc.exe"
+
+  is not able to compile a simple test program.
+
+  It fails with the following output:
+
+    Change Dir: 'E:/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/CMakeFiles/CMakeScratch/TryCompile-wlm8fs'
+    
+    Run Build Command(s): C:/Espressif/tools/ninja/1.12.1/ninja.exe -v cmTC_cafd7
+    [1/2] C:\Espressif\tools\xtensa-esp-elf\esp-15.2.0_20251204\xtensa-esp-elf\bin\xtensa-esp32s3-elf-gcc.exe   @"E:/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/toolchain/cflags" -o CMakeFiles/cmTC_cafd7.dir/testCCompiler.c.obj -c E:/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/CMakeFiles/CMakeScratch/TryCompile-wlm8fs/testCCompiler.c
+    FAILED: CMakeFiles/cmTC_cafd7.dir/testCCompiler.c.obj 
+    C:\Espressif\tools\xtensa-esp-elf\esp-15.2.0_20251204\xtensa-esp-elf\bin\xtensa-esp32s3-elf-gcc.exe   @"E:/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/toolchain/cflags" -o CMakeFiles/cmTC_cafd7.dir/testCCompiler.c.obj -c E:/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/CMakeFiles/CMakeScratch/TryCompile-wlm8fs/testCCompiler.c
+    xtensa-esp-elf-gcc.exe: fatal error: cannot read spec file '/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/specs/picolibc.specs': No such file or directory
+    compilation terminated.
+    ninja: build stopped: subcommand failed.
+    
+    
+
+
+
+  CMake will not be able to correctly generate this project.
+Call Stack (most recent call first):
+  D:/ProgramFiles/ESP/v6.0.1/esp-idf/tools/cmake/project.cmake:622 (__project)
+  CMakeLists.txt:7 (project)
+
+

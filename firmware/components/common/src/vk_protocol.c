@@ -109,3 +109,46 @@ uint8_t vk_osd_sanitize(char *dst, size_t dst_cap, const char *src)
     dst[n] = 0;
     return n;
 }
+
+/* ------------------------------------------------------------------ CRC */
+
+/*
+ * CRC32 (IEEE 802.3, 反射多项式 0xEDB88320)。
+ * 用实时计算而不是 256 项查表: 这块代码在手持端只用于整包校验 (一次),
+ * 查表要占 1 KB flash, 不值得。块级校验走 CRC16, 那个才是频繁调用的。
+ */
+uint32_t vk_crc32_update(uint32_t crc, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+        }
+    }
+    return crc;
+}
+
+uint32_t vk_crc32(const void *data, size_t len)
+{
+    return ~vk_crc32_update(0xFFFFFFFFu, data, len);
+}
+
+/*
+ * CRC16-CCITT (多项式 0x1021, 初值 0xFFFF)。
+ * 只做块级校验 (每块 4 KB), 需要快, 所以用半字节查表。
+ */
+uint16_t vk_crc16(const void *data, size_t len)
+{
+    static const uint16_t tbl[16] = {
+        0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7,
+        0x8108, 0x9129, 0xA14A, 0xB16B, 0xC18C, 0xD1AD, 0xE1CE, 0xF1EF,
+    };
+    const uint8_t *p = (const uint8_t *)data;
+    uint16_t crc = 0xFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc = (uint16_t)((crc << 4) ^ tbl[((crc >> 12) ^ (p[i] >> 4)) & 0x0F]);
+        crc = (uint16_t)((crc << 4) ^ tbl[((crc >> 12) ^ (p[i] & 0x0F)) & 0x0F]);
+    }
+    return crc;
+}

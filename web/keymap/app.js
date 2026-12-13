@@ -120,6 +120,30 @@ const PRESETS = [
 const SLOT_TITLE = { voice: "Voice", yes: "Yes", no: "No" };
 
 let port = null;
+
+/* ============================================================================
+   数据调试：状态容器（必须定义在 setConnected 之前）
+   ============================================================================
+   为什么放这么靠前: setConnected() 在脚本初始化早期就会被调用一次，它要刷新
+   调试页的统计。如果 dbg/dbgEl 定义在文件末尾，那一时刻它们还在 TDZ 里，
+   一访问就抛 "Cannot access before initialization"。实测踩过这个坑。
+
+   不缓存 DOM 引用: 同上，早期查询时相关元素可能还没被前面的代码碰到；
+   每次实时 getElementById 最稳，渲染本来就 100 ms 一次，开销可忽略。
+   */
+const dbgEl = (id) => document.getElementById(id);
+
+const dbg = {
+  entries: [],      /* {ts, kind, body, hex} */
+  paused: false,
+  rendered: 0,      /* 已渲染条数（增量追加用） */
+  bytes: 0,
+  lines: 0,
+  frames: 0,
+  badFrames: 0,
+  dirty: false,
+  MAX: 3000,        /* 上限：再多会把浏览器拖卡，调试也不需要那么久的历史 */
+};
 let reader = null;
 let writer = null;
 let readBuf = "";
@@ -661,6 +685,9 @@ function applyStickyWithKey() {
 }
 
 function setConnected(on) {
+  /* 调试页的统计要跟着连接状态走: 未连接时显示"未连接"而不是残留旧数字。
+     dbgUpdateStat 定义在文件末尾, 函数声明会提升, 这里可以直接调。 */
+  if (typeof dbgUpdateStat === "function") dbgUpdateStat();
   $("status").textContent = on ? "已连接" : "未连接";
   $("status").classList.toggle("on", on);
   $("status").classList.toggle("off", !on);
@@ -688,6 +715,8 @@ function setConnected(on) {
     if (!lcdFlashTimer) lcdMode = "idle";
     paintLcd();
   }
+  /* OTA 区块的可用性完全跟着连接状态走，统一在这里刷，避免两处规则打架 */
+  otaSyncButtons();
 }
 
 /** Eco forces idle blank on device — lock the checkbox while eco is on. */
@@ -739,13 +768,140 @@ async function readUntil(pred, ms = 2000) {
   return null;
 }
 
+/* —— CDC 字节分流：文本行 / 二进制帧 ——
+ * 为什么要逐字节过状态机：一次 read() 回来的数据可能把一帧切成两半，也可能把一行
+ * 文本切成两半 —— 只有按字节喂，边界才不依赖 USB 的分包运气。
+ * 为什么能这样分流：现有文本命令全是 ASCII（K/B/I/E/T/S/P…），字节值都 < 0x80，
+ * 永远不会出现 0xA5；所以见到 0xA5 0x5A 就一定是 OTA 二进制帧头，
+ * 其余字节原样流进 readBuf，文本解析路径（drainCdc / readUntil）一行都不用改。
+ */
+const OTA_MAGIC0 = 0xa5;
+const OTA_MAGIC1 = 0x5a;
+/** 接收方向载荷上限：目前只有 ACK(3) / STAT(9)。超限说明是垃圾或半帧，
+ *  不能按它分配缓冲，直接丢掉等下一个帧头。 */
+const OTA_RX_PAYLOAD_MAX = 256;
+
+const cdcDec = new TextDecoder();
+let cdcTextBytes = []; /* 已收下、还没转成文本的字节 */
+let cdcState = "text"; /* text | magic | type | len-lo | len-hi | payload | crc-lo | crc-hi */
+let cdcFrameType = 0;
+let cdcFrameLen = 0;
+/** type + len(2) + payload —— 正好是 crc16 的覆盖范围，收齐后一次性校验。 */
+let cdcFrameBody = null;
+let cdcFramePos = 0;
+let cdcCrcLo = 0;
+
+function cdcFlushText() {
+  if (!cdcTextBytes.length) return;
+  const bytes = Uint8Array.from(cdcTextBytes);
+  /* stream:true：某个多字节 UTF-8 字符若被切在两段之间，TextDecoder 自己接上 */
+  const txt = cdcDec.decode(bytes, { stream: true });
+  readBuf += txt;
+  cdcTextBytes = [];
+  /* 旁路嗅探：只记录，不影响上面的解析。
+     stream 模式下不完整的多字节字符会解出空串，那种情况没有可读内容，跳过。 */
+  if (txt) dbgPush("text", txt, bytes);
+}
+
+/** 换连接时清干净：上一根线留下的半帧不能算进这一根。 */
+function cdcResetSplit() {
+  cdcTextBytes = [];
+  cdcState = "text";
+  cdcFrameType = 0;
+  cdcFrameLen = 0;
+  cdcFrameBody = null;
+  cdcFramePos = 0;
+  cdcCrcLo = 0;
+  try { cdcDec.decode(); } catch (_) { /* 丢掉解码器里残留的半字符 */ }
+}
+
+function cdcFeed(bytes) {
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    switch (cdcState) {
+      case "text":
+        if (b === OTA_MAGIC0) {
+          cdcFlushText();
+          cdcState = "magic";
+        } else {
+          cdcTextBytes.push(b);
+        }
+        break;
+      case "magic":
+        if (b === OTA_MAGIC1) cdcState = "type";
+        else if (b === OTA_MAGIC0) { /* 连着两个 0xA5：重新等 0x5A */ }
+        else {
+          /* 0xA5 只是个普通字节（理论上不会发生）：还回文本流，当前字节重来一次 */
+          cdcTextBytes.push(OTA_MAGIC0);
+          cdcState = "text";
+          i--;
+        }
+        break;
+      case "type":
+        cdcFrameType = b;
+        cdcState = "len-lo";
+        break;
+      case "len-lo":
+        cdcFrameLen = b;
+        cdcState = "len-hi";
+        break;
+      case "len-hi":
+        cdcFrameLen |= b << 8;
+        if (cdcFrameLen > OTA_RX_PAYLOAD_MAX) {
+          ota.rxBadFrames++;
+          dbgPush("error", `帧长 ${cdcFrameLen} 超过上限 ${OTA_RX_PAYLOAD_MAX}，丢弃并重新找帧头`);
+          cdcState = "text";
+          break;
+        }
+        cdcFrameBody = new Uint8Array(3 + cdcFrameLen);
+        cdcFrameBody[0] = cdcFrameType;
+        cdcFrameBody[1] = cdcFrameLen & 0xff;
+        cdcFrameBody[2] = (cdcFrameLen >> 8) & 0xff;
+        cdcFramePos = 0;
+        cdcState = cdcFrameLen ? "payload" : "crc-lo";
+        break;
+      case "payload":
+        cdcFrameBody[3 + cdcFramePos] = b;
+        if (++cdcFramePos >= cdcFrameLen) cdcState = "crc-lo";
+        break;
+      case "crc-lo":
+        cdcCrcLo = b;
+        cdcState = "crc-hi";
+        break;
+      case "crc-hi": {
+        const crc = (cdcCrcLo | (b << 8)) & 0xffff;
+        const body = cdcFrameBody;
+        cdcState = "text";
+        cdcFrameBody = null;
+        if (!body || crc16Of(body) !== crc) {
+          /* 校验不过就当没收到：不猜、不半信半疑地喂给 OTA 状态机 */
+          ota.rxBadFrames++;
+          dbgPush("error",
+            `CRC16 校验失败 type=0x${cdcFrameType.toString(16).padStart(2, "0")} ` +
+            `len=${cdcFrameLen} 期望=0x${crc.toString(16)}`, body);
+          break;
+        }
+        handleOtaFrame(cdcFrameType, body.subarray(3));
+        /* 记一笔已通过的帧。hex 用 body（type+len2+payload），正好是 crc 覆盖范围 */
+        dbgPush("frame",
+          `type=0x${cdcFrameType.toString(16).padStart(2, "0")} ` +
+          `len=${cdcFrameLen} crc=0x${crc.toString(16).padStart(4, "0")} OK`, body);
+        break;
+      }
+      default:
+        cdcState = "text";
+        break;
+    }
+  }
+  cdcFlushText();
+}
+
 async function pumpRead() {
-  const dec = new TextDecoder();
   try {
     while (port && reader) {
       const { value, done } = await reader.read();
       if (done) break;
-      if (value) readBuf += dec.decode(value, { stream: true });
+      if (value) cdcFeed(value);
     }
   } catch (_) {
     /* disconnected */
@@ -997,6 +1153,7 @@ async function openAndInit(selectedPort) {
   reader = port.readable.getReader();
   writer = port.writable.getWriter();
   readBuf = "";
+  cdcResetSplit();
   setConnected(true);
   /* Port chooser just closed; don't leave focus on 断开. */
   focusAfterConnect();
@@ -1130,6 +1287,7 @@ async function connect({ forcePick = false } = {}) {
 }
 
 async function disconnect({ silent = false } = {}) {
+  otaOnDisconnect();
   stopStatusPoll();
   try { reader?.releaseLock(); } catch (_) {}
   try { writer?.releaseLock(); } catch (_) {}
@@ -1144,6 +1302,523 @@ async function disconnect({ silent = false } = {}) {
   lcdUnixAt = 0;
   setConnected(false);
   if (!silent) log("已断开");
+}
+
+/* ============================== 固件升级（OTA） ==============================
+ * 串口帧契约见 docs/OTA_DESIGN.md §4：
+ *   0xA5 0x5A | type | len(LE u16) | payload | crc16
+ *   crc16 = CCITT-FALSE(poly 0x1021 / init 0xFFFF)，覆盖 type + len + payload，全小端
+ * 与接收端约定的流控是「发一块、等这块的 ACK、再发下一块」：接收端没有大缓冲，
+ * 它必须把那 4 KB 拆成 18 个 ESP-NOW 包发完、等手持端写 flash 才回 ACK。
+ * 所以这里绝不能为了快而预发多块 —— 背压就是可靠性本身。
+ *
+ * 联调时要和接收端对齐的三处细节（文档 §4 没写死，这里是 web 侧的取值）：
+ *   1. CHUNK 的 ACK 必须回**同一个 seq**；ack 超时给 8 s（见下方超时说明）。
+ *   2. status=0 表示写成功；status=1 表示「这一块重来」——按本节需求约定；
+ *      若接收端实际语义不同，改这里的重发判定即可，不必动帧格式。
+ *   3. FINISH 的最终 ACK 的 seq 约定为**总块数**（totalBlocks），
+ *      这样迟到的块 ACK 不会冒充最终结论（见 handleOtaFrame 的说明）。
+ */
+
+const OTA_BLOCK = 4096; /* 与接收端 block_size 一致；超过 ESP-NOW 缓冲能力会掉块 */
+const OTA_MAX_IMAGE = 0x300000; /* 手持 ota_0 分区容量，见 OTA_DESIGN §2 */
+const OTA_MAX_RETRY = 3; /* 同一块最多发 3 次（首次 + 2 次重发）＝ 设计文档的「最多 3 次」 */
+const OTA_T_START = 0x01;
+const OTA_T_CHUNK = 0x02;
+const OTA_T_FINISH = 0x03;
+const OTA_T_ABORT = 0x04;
+const OTA_T_ACK = 0x81;
+const OTA_T_STAT = 0x82;
+/* 超时要覆盖接收端自己的重传预算，否则会亲手掐死整次会话：
+ *   CHUNK 的 ACK 不是「一块传完就回」，接收端要拆 18 个 ESP-NOW 包、按自己的
+ *   超时重发（最坏 3 次 × 2 s ≈ 6 s）才拿到手持端确认。web 等不足 6 s 就会误判
+ *   超时、重发同一 seq；而接收端对已确认块的重复 CHUNK 只能丢弃，几轮下来整次
+ *   会话会被它判死。所以这里取 8 s（> 6 s 的最坏值），代价只是「真断链时多等一会」。
+ * START 要等 esp_ota_begin；FINISH 要等手持端整包 CRC32 + 切分区，给足 30 s。 */
+/*
+ * START 的等待预算必须覆盖接收端的擦除等待。
+ * 接收端发 BEGIN 后等手持端 esp_ota_begin 完成, 单次预算 8 s;
+ * 原来这里只等 5 s, 擦除稍慢就抛"接收端没有回 ACK"并发 ABORT,
+ * 与接收端还在等待的状态互相打架 —— 表现为"刚开始升级就失败"。
+ * 25 s 覆盖接收端最坏 8 s×3 次重试（最坏 24 s） + 余量。
+ */
+const OTA_START_TIMEOUT = 25000;
+const OTA_ACK_TIMEOUT = 8000;
+const OTA_FINISH_TIMEOUT = 30000;
+/* 等待结果里的两个本地哨兵：其余数字都是接收端给的 status（0=OK, 1=重试） */
+const OTA_WAIT_TIMEOUT = -1;
+const OTA_WAIT_ABORTED = -2;
+
+/** CRC32 IEEE（反射多项式 0xEDB88320，init/final 取反）——与接收端/手持端同算法。
+ *  用查表：整包 1.6 MB 要算一遍，实时计算要多花一个数量级的 CPU 时间。 */
+let crc32Table = null;
+function crc32Of(bytes) {
+  if (!crc32Table) {
+    crc32Table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crc32Table[i] = c >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = crc32Table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** CRC16-CCITT-FALSE：poly 0x1021 / init 0xFFFF / 不反射 / 不异或输出。
+ *  与 firmware/components/common/src/vk_protocol.c 的 vk_crc16 等价
+ *  （标准向量 "123456789" → 0x29B1）。帧长只有几字节，逐位算足够。 */
+function crc16Of(bytes) {
+  let crc = 0xffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc ^= (bytes[i] & 0xff) << 8;
+    for (let b = 0; b < 8; b++) {
+      crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+    }
+  }
+  return crc & 0xffff;
+}
+
+/** 组帧。crc16 覆盖 type + len + payload，所以从 frame[2] 算到 payload 末尾。 */
+function buildOtaFrame(type, payload) {
+  const len = payload ? payload.length : 0;
+  const frame = new Uint8Array(2 + 3 + len + 2);
+  frame[0] = OTA_MAGIC0;
+  frame[1] = OTA_MAGIC1;
+  frame[2] = type & 0xff;
+  frame[3] = len & 0xff;
+  frame[4] = (len >> 8) & 0xff;
+  if (len) frame.set(payload, 5);
+  const crc = crc16Of(frame.subarray(2, 5 + len));
+  frame[5 + len] = crc & 0xff;
+  frame[6 + len] = (crc >> 8) & 0xff;
+  return frame;
+}
+
+const ota = {
+  file: null,
+  running: false,
+  /** 用户点了取消 / 串口断了：主循环每一处 await 之后都要看这个标志。 */
+  cancelFlag: false,
+  abortSent: false,
+  total: 0,
+  crc32: 0,
+  totalBlocks: 0,
+  ackedBytes: 0,
+  retries: 0,
+  speedKbs: 0,
+  lastBytes: 0,
+  lastAt: 0,
+  startedAt: 0,
+  /** key = `seq:N` → { resolve, timer }；ACK 只解同一个号的等待者，绝不跨号认领。 */
+  waiters: new Map(),
+  stat: null, /* 最近一帧 STAT：{ sent, acked, state } */
+  rxBadFrames: 0,
+};
+
+function otaSleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/** ACK 的等待键：一律按 seq 编号，连 FINISH 的最终确认也用它自己的 seq。
+ *  统一在这里拼，避免调用处一个写数字一个写字符串（那样永远等不到 ACK）。 */
+function otaAckKey(seq) {
+  return `seq:${seq | 0}`;
+}
+
+/** 等某个 ACK。resolve 值：0/1/其它 status，或 OTA_WAIT_TIMEOUT / OTA_WAIT_ABORTED。
+ *  定时器在 resolve 时清掉，避免上传结束后还留一堆待触发的 timeout。 */
+function otaWaitAck(seq, ms) {
+  const key = otaAckKey(seq);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      ota.waiters.delete(key);
+      resolve(OTA_WAIT_TIMEOUT);
+    }, ms);
+    ota.waiters.set(key, { resolve, timer });
+  });
+}
+
+function otaReleaseWaiters(value) {
+  for (const [, w] of ota.waiters) {
+    clearTimeout(w.timer);
+    w.resolve(value);
+  }
+  ota.waiters.clear();
+}
+
+async function otaWriteFrame(type, payload) {
+  if (!writer) throw new Error("串口已断开");
+  await writer.write(buildOtaFrame(type, payload));
+}
+
+/** ABORT 幂等：取消时先发一次，catch 里兜底再调用一次也不会重复发。 */
+async function otaSendAbort() {
+  if (!writer || ota.abortSent) return;
+  ota.abortSent = true;
+  try {
+    await otaWriteFrame(OTA_T_ABORT, null);
+  } catch (_) {
+    /* 端口可能已经没了 —— 接收端有自己的 5 s 无数据超时兜底 */
+  }
+}
+
+/** 接收方向组帧完成后进这里（由 cdcFeed 调用）。 */
+function handleOtaFrame(type, payload) {
+  if (type === OTA_T_ACK && payload.length >= 3) {
+    const seq = payload[0] | (payload[1] << 8);
+    const status = payload[2];
+    /* 严格按 seq 匹配，不做「任意 ACK 都算最终确认」的兜底：
+       接收端在非接收态会对重复 CHUNK 回 ACK(seq, FAIL/其它)，那种帧如果被当成
+       FINISH 的结论，就会把一次失败的块传输误报成「升级完成」。 */
+    const key = otaAckKey(seq);
+    const w = ota.waiters.get(key);
+    if (!w) return; /* 迟到的重复 ACK：丢掉，不能影响下一块 */
+    clearTimeout(w.timer);
+    ota.waiters.delete(key);
+    w.resolve(status);
+    return;
+  }
+  if (type === OTA_T_STAT && payload.length >= 9) {
+    const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    ota.stat = {
+      sent: dv.getUint32(0, true),
+      acked: dv.getUint32(4, true),
+      state: payload[8],
+    };
+    return;
+  }
+  /* 未知 type：忽略。可能是接收端未来加的字段，不该因为它中断本次升级。 */
+}
+
+/* —— 进度展示 —— */
+
+function fmtBytes(n) {
+  const b = Math.max(0, Number(n) || 0);
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function fmtDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return `${s} 秒`;
+  const m = Math.floor(s / 60);
+  return `${m} 分 ${String(s % 60).padStart(2, "0")} 秒`;
+}
+
+function otaSetLine(text, kind) {
+  const el = $("otaLine");
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle("error", kind === "error");
+  el.classList.toggle("ok", kind === "ok");
+}
+
+function otaRenderProgress() {
+  const pct = ota.total ? Math.min(100, (ota.ackedBytes / ota.total) * 100) : 0;
+  const fill = $("otaBarFill");
+  if (fill) fill.style.width = `${pct.toFixed(1)}%`;
+  const bar = $("otaBar");
+  if (bar) bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+  const pctEl = $("otaPercent");
+  if (pctEl) pctEl.textContent = `${pct >= 100 ? "100" : pct.toFixed(1)}%`;
+
+  /* 速度用指数滑动平均：单块里含重传会让瞬时值跳一下，平均之后才像「速度」。
+     起点在 START 握手之后，否则算进去的是 CRC32 计算时间。 */
+  const now = performance.now();
+  if (ota.running && ota.lastAt) {
+    const dt = (now - ota.lastAt) / 1000;
+    const db = ota.ackedBytes - ota.lastBytes;
+    if (dt > 0.05 && db > 0) {
+      const inst = db / dt / 1024;
+      ota.speedKbs = ota.speedKbs ? ota.speedKbs * 0.7 + inst * 0.3 : inst;
+      ota.lastBytes = ota.ackedBytes;
+      ota.lastAt = now;
+    }
+  }
+  const speedEl = $("otaSpeed");
+  if (speedEl) speedEl.textContent = `${ota.speedKbs.toFixed(1)} KB/s`;
+
+  const etaEl = $("otaEta");
+  if (etaEl) {
+    const left = ota.total - ota.ackedBytes;
+    if (!ota.running || !left || !(ota.speedKbs > 0.01)) {
+      etaEl.textContent = ota.running ? "剩余 —" : left === 0 && ota.total ? "剩余 0 秒" : "剩余 —";
+    } else {
+      etaEl.textContent = `剩余 ${fmtDuration(left / 1024 / ota.speedKbs)}`;
+    }
+  }
+  const box = document.querySelector(".ota-progress");
+  if (box) box.classList.toggle("done", !ota.running && !!ota.total && ota.ackedBytes >= ota.total);
+}
+
+/* —— 与串口占用互斥 —— */
+
+/** 上传期间码住所有会写串口的控件。为什么不禁用整套 UI：改键位只动本地状态，
+ *  不写串口（要用户再点「保存到设备」），没理由一起关掉。 */
+const OTA_LOCKED_IDS = ["btnLoad", "btnSave", "btnReset", "blRange", "idleBlank", "ecoRadio"];
+
+function setOtaBusy(on) {
+  if (on) {
+    for (const id of OTA_LOCKED_IDS) {
+      const el = $(id);
+      if (el) el.disabled = true;
+    }
+  } else {
+    /* 交给 setConnected 按当前连接状态重算所有控件的可用性，避免这里硬编码第二套规则 */
+    setConnected(!!writer);
+  }
+  otaSyncButtons();
+}
+
+/** 连接状态、文件、上下文中任一变化后都要刷一次按钮和提示语。 */
+function otaSyncButtons() {
+  const startBtn = $("otaStart");
+  if (!startBtn) return;
+  const connected = !!writer;
+  startBtn.disabled = !connected || ota.running || !ota.file;
+  const cancelBtn = $("otaCancel");
+  if (cancelBtn) cancelBtn.disabled = !ota.running || ota.cancelFlag;
+  const fileEl = $("otaFile");
+  if (fileEl) fileEl.disabled = ota.running;
+  const verEl = $("otaVersion");
+  if (verEl) verEl.disabled = ota.running;
+  const tip = $("otaTip");
+  if (tip) {
+    tip.textContent = !connected
+      ? "请先连接接收端（上方「连接接收端」）。未连接时不能开始升级。"
+      : ota.running
+        ? "升级中：状态轮询已暂停，其它写串口的按钮已禁用。中途可「取消」，接收端会收到 ABORT。"
+        : "已连接。选好 .bin 后点「开始升级」；过程中别拔线、别关页面。";
+  }
+}
+
+/** 断线：把所有在等的 ACK 解掉，主循环立刻退回可重试状态。 */
+function otaOnDisconnect() {
+  if (!ota.running) {
+    otaReleaseWaiters(OTA_WAIT_ABORTED);
+    return;
+  }
+  ota.cancelFlag = true;
+  otaReleaseWaiters(OTA_WAIT_ABORTED);
+  otaSetLine("串口已断开，升级中止（重新连接后可重试）", "error");
+}
+
+function otaCancel() {
+  if (!ota.running) return;
+  ota.cancelFlag = true;
+  otaSetLine("正在取消…");
+  /* 先解掉等待者让主循环立刻退出，再通知接收端；顺序反了会白等一个 ACK 超时 */
+  otaReleaseWaiters(OTA_WAIT_ABORTED);
+  otaSendAbort().catch(() => {});
+  otaSyncButtons();
+  log("已请求取消升级");
+}
+
+/* —— 上传主流程 ——
+ * 状态机（单条 async 流程 + 一个 waiters 表，不做成回调地狱也不做成显式状态枚举）：
+ *   idle ──START/ACK(0)=0──▶ sending ──每块 CHUNK/ACK=0──▶ … ──FINISH/ACK──▶ done
+ *     │                        │ retry(ACK=1 或超时，≤3 次，同 seq 重发)
+ *     └── 任何异常/取消/断线 ──▶ idle（发 ABORT，UI 回到可重试）
+ */
+async function otaUpload() {
+  if (!writer) {
+    otaSetLine("请先连接接收端", "error");
+    return;
+  }
+  if (ota.running) return;
+  const file = ota.file;
+  if (!file) {
+    otaSetLine("请先选择 .bin 固件", "error");
+    return;
+  }
+  if (!file.size) {
+    otaSetLine("固件文件是空的", "error");
+    return;
+  }
+  if (file.size > OTA_MAX_IMAGE) {
+    otaSetLine(
+      `固件 ${fmtBytes(file.size)} 超过分区容量 ${fmtBytes(OTA_MAX_IMAGE)}（见 OTA_DESIGN §2）`,
+      "error"
+    );
+    return;
+  }
+
+  const total = file.size;
+  const version = Math.max(0, Math.min(0xffffffff, Math.floor(Number($("otaVersion")?.value) || 0)));
+  ota.running = true;
+  ota.cancelFlag = false;
+  ota.abortSent = false;
+  ota.total = total;
+  ota.totalBlocks = Math.ceil(total / OTA_BLOCK);
+  ota.ackedBytes = 0;
+  ota.retries = 0;
+  ota.speedKbs = 0;
+  ota.lastBytes = 0;
+  ota.lastAt = 0;
+  ota.stat = null;
+  ota.rxBadFrames = 0;
+  ota.startedAt = performance.now();
+  setOtaBusy(true);
+  otaRenderProgress();
+  otaSetLine("正在计算 CRC32…");
+
+  /* 状态轮询会每 1.5 s 往串口写一条 "S?"：升级期间必须停，否则文本写和块帧交错，
+     接收端解析器还要分辨上下文。cdcDrain 只读不写，继续留着不碍事。 */
+  if (statusTimer) {
+    clearInterval(statusTimer);
+    statusTimer = null;
+  }
+
+  try {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const crc = crc32Of(buf);
+    ota.crc32 = crc;
+    if (ota.cancelFlag) throw new Error("已取消");
+    otaSetLine(`CRC32 ${crc.toString(16).padStart(8, "0").toUpperCase()} · 发送 START…`);
+
+    /* START：total_size u32, crc32 u32, version u32, block_size u16 */
+    const startPayload = new Uint8Array(14);
+    const dv = new DataView(startPayload.buffer);
+    dv.setUint32(0, total, true);
+    dv.setUint32(4, crc, true);
+    dv.setUint32(8, version, true);
+    dv.setUint16(12, OTA_BLOCK, true);
+    /* 文档 §6：START 的应答是 ACK(0) —— 和第一块复用同一个 seq 号，因为两者不会同时在途 */
+    const startWait = otaWaitAck(0, OTA_START_TIMEOUT);
+    await otaWriteFrame(OTA_T_START, startPayload);
+    const st = await startWait;
+    if (st === OTA_WAIT_ABORTED) throw new Error("已取消");
+    if (st === OTA_WAIT_TIMEOUT) throw new Error("接收端没有回 ACK（25 s 超时）");
+    if (st !== 0) throw new Error(`接收端拒绝 START（status=${st}）`);
+
+    /* 速度从这里开始算，前面那段是本地 CRC32 时间 */
+    ota.startedAt = performance.now();
+    ota.lastAt = performance.now();
+
+    for (let seq = 0; seq < ota.totalBlocks; seq++) {
+      const off = seq * OTA_BLOCK;
+      const view = buf.subarray(off, Math.min(off + OTA_BLOCK, total));
+      let ok = false;
+      let lastAckText = "—";
+      for (let attempt = 1; attempt <= OTA_MAX_RETRY && !ok; attempt++) {
+        if (ota.cancelFlag) throw new Error("已取消");
+        const payload = new Uint8Array(2 + view.length);
+        payload[0] = seq & 0xff;
+        payload[1] = (seq >> 8) & 0xff;
+        payload.set(view, 2);
+        /* 先挂等待者、再写帧：ACK 有可能在 write 的 promise 结算前就回来，
+           顺序反过来会白等一个完整超时。 */
+        const wait = otaWaitAck(seq, OTA_ACK_TIMEOUT);
+        await otaWriteFrame(OTA_T_CHUNK, payload);
+        const ack = await wait;
+        if (ack === OTA_WAIT_ABORTED) throw new Error("已取消");
+        lastAckText = ack === OTA_WAIT_TIMEOUT ? "ACK 超时" : `status=${ack}`;
+        if (ack === 0) {
+          ok = true;
+          break;
+        }
+        if (attempt < OTA_MAX_RETRY) {
+          ota.retries++;
+          const why = ack === OTA_WAIT_TIMEOUT ? "ACK 超时" : `接收端要求重试(status=${ack})`;
+          otaSetLine(`第 ${seq} 块${why}，第 ${attempt + 1} 次重发…`);
+          /* 退避一下再压同一块：立刻重发往往还在同一段空中干扰里 */
+          await otaSleep(80 * attempt);
+        }
+      }
+      if (!ok) {
+        throw new Error(
+          `第 ${seq} 块重发 ${OTA_MAX_RETRY} 次仍失败（最后一次 ${lastAckText}）`
+        );
+      }
+      ota.ackedBytes = off + view.length;
+      otaRenderProgress();
+      const line = $("otaLine");
+      if (line && !ota.cancelFlag) {
+        const extra = ota.retries ? ` · 重传 ${ota.retries} 次` : "";
+        otaSetLine(`第 ${seq + 1}/${ota.totalBlocks} 块已确认（${fmtBytes(view.length)}）${extra}`);
+      }
+    }
+
+    /* FINISH 的确认 seq 约定为「总块数」（最后一块的下一号），这样迟到的块 ACK 不会
+       冒充最终结论。接收端的 ACK(fin) 必须按这个号回，否则这里会超时。 */
+    otaSetLine("已发完，等待手持端整包校验…");
+    const finWait = otaWaitAck(ota.totalBlocks, OTA_FINISH_TIMEOUT);
+    await otaWriteFrame(OTA_T_FINISH, null);
+    const fin = await finWait;
+    if (fin === OTA_WAIT_ABORTED) throw new Error("已取消");
+    if (fin === OTA_WAIT_TIMEOUT) throw new Error("FINISH 后 30 s 没有最终 ACK");
+    if (fin !== 0) throw new Error(`最终校验失败或接收端中止（status=${fin}）`);
+
+    ota.ackedBytes = total;
+    ota.speedKbs = 0;
+    otaRenderProgress();
+    const cost = (performance.now() - ota.startedAt) / 1000;
+    otaSetLine(
+      `升级完成 · ${fmtBytes(total)} · 用时 ${fmtDuration(cost)} · 重传 ${ota.retries} 次` +
+        ` · 手持端会自行重启`,
+      "ok"
+    );
+    log("固件升级完成");
+  } catch (e) {
+    const msg = e?.message || String(e);
+    otaSetLine(`升级中止：${msg}`, "error");
+    log(`升级中止：${msg}`);
+    /* 任何失败都告诉接收端收摊：它那边还在等下一块，不能让它挂在那儿 */
+    await otaSendAbort();
+  } finally {
+    ota.running = false;
+    otaReleaseWaiters(OTA_WAIT_ABORTED);
+    otaRenderProgress();
+    setOtaBusy(false);
+    if (writer) {
+      /* 上传期间设备可能吐过文本行（比如它自己的 OTA 日志），别让它们污染下一条命令 */
+      clearCdcForCmd();
+      startStatusPoll();
+    }
+  }
+}
+
+function otaPickFile(file) {
+  ota.file = file || null;
+  const wrap = document.querySelector(".ota-file");
+  if (wrap) wrap.classList.toggle("has-file", !!ota.file);
+  const nameEl = $("otaFileName");
+  if (nameEl) {
+    nameEl.textContent = ota.file ? `${ota.file.name} · ${fmtBytes(ota.file.size)}` : "未选择 .bin 文件";
+  }
+  if (ota.file && !/\.bin$/i.test(ota.file.name)) {
+    otaSetLine("文件后缀不是 .bin —— 仍会按二进制原样上传，确认是固件镜像再开始", "error");
+  } else if (ota.file) {
+    const blocks = Math.ceil(ota.file.size / OTA_BLOCK);
+    otaSetLine(`${ota.file.name} · ${fmtBytes(ota.file.size)} · ${blocks} 块（${OTA_BLOCK} B/块）`);
+  } else {
+    otaSetLine("等待选择固件");
+  }
+  ota.total = ota.file ? ota.file.size : 0;
+  ota.ackedBytes = 0;
+  ota.speedKbs = 0;
+  otaRenderProgress();
+  otaSyncButtons();
+}
+
+function otaWireUi() {
+  $("otaFile")?.addEventListener("change", (e) => {
+    otaPickFile(e.target.files?.[0] || null);
+  });
+  $("otaStart")?.addEventListener("click", () => {
+    otaUpload().catch((err) => {
+      otaSetLine(`升级中止：${err?.message || err}`, "error");
+      log(String(err?.message || err));
+    });
+  });
+  $("otaCancel")?.addEventListener("click", () => otaCancel());
+  otaSyncButtons();
+  otaRenderProgress();
 }
 
 async function loadFromDevice() {
@@ -1425,6 +2100,7 @@ function wireUi() {
 buildModChips();
 buildPresets();
 wireUi();
+otaWireUi();
 render();
 setConnected(false);
 paintLcd();
@@ -1437,4 +2113,234 @@ document.addEventListener("visibilitychange", () => {
 
 if (!window.isSecureContext || location.protocol === "file:") {
   log(secureContextHint());
+}
+
+/* ============================================================================
+   功能导航（tab）
+   ============================================================================
+   为什么用 data-tab/data-panel 而不是改路由: 这是纯静态页，加 hash 路由会牵动
+   现有的初始化流程；用属性匹配最省事，也不会破坏书签/刷新语义。
+   选择记在 localStorage —— 调试时反复刷新页面不用每次重新点。 */
+const TAB_KEY = "zhiyan.tab";
+const tabButtons = Array.from(document.querySelectorAll(".tab"));
+const tabPanels = Array.from(document.querySelectorAll(".tab-panel"));
+
+function selectTab(name) {
+  const valid = tabPanels.some((p) => p.dataset.panel === name);
+  if (!valid) name = "keys";
+  for (const b of tabButtons) {
+    const on = b.dataset.tab === name;
+    b.classList.toggle("is-active", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  }
+  for (const p of tabPanels) {
+    p.hidden = p.dataset.panel !== name;
+  }
+  try { localStorage.setItem(TAB_KEY, name); } catch (_) { /* 隐私模式 */ }
+  /* 切到调试页时把视图刷到底，否则看到的还是上次的位置 */
+  if (name === "debug") dbgRender(true);
+}
+
+for (const b of tabButtons) {
+  b.addEventListener("click", () => selectTab(b.dataset.tab));
+}
+
+/* ============================================================================
+   数据调试：把接收端发来的每个字节/每一帧原样记下来
+   ============================================================================
+   为什么挂在 cdcFeed 而不是单独再读一次串口: Web Serial 的 reader 只能被一个
+   消费者读，再开一个会把字节流撕碎。所以走"旁路嗅探"——原始解析照旧，这里只
+   在旁边记录，互不影响。
+
+   暂停的语义: 继续收集，只是不刷新画面（冻结住好看清某一段）。
+   恢复时一次性补上暂停期间的内容，不会丢。 */
+
+
+function dbgStamp() {
+  const d = new Date();
+  const p = (n, w) => String(n).padStart(w, "0");
+  return `${p(d.getHours(), 2)}:${p(d.getMinutes(), 2)}:${p(d.getSeconds(), 2)}.${p(d.getMilliseconds(), 3)}`;
+}
+
+function dbgHexDump(u8) {
+  /* 允许传普通数组: 调用方可能给的是拼好的帧字节，不一定是 TypedArray */
+  if (!u8 || typeof u8.length !== "number") return "";
+  if (typeof u8.subarray !== "function") u8 = Uint8Array.from(u8);
+  const out = [];
+  for (let i = 0; i < u8.length; i += 16) {
+    const slice = u8.subarray(i, i + 16);
+    const hex = Array.from(slice, (b) => b.toString(16).padStart(2, "0")).join(" ");
+    const asc = Array.from(slice, (b) => (b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : ".")).join("");
+    out.push(hex.padEnd(47, " ") + "  " + asc);
+  }
+  return out.join("\n");
+}
+
+function dbgPush(kind, body, bytes) {
+  dbg.bytes += bytes ? bytes.length : 0;
+  if (kind === "text") dbg.lines++;
+  else if (kind === "frame") dbg.frames++;
+  else if (kind === "error") dbg.badFrames++;
+
+  /* 文本里的 CRLF 去掉再存，否则每条会多出一个空行 */
+  const clean = kind === "text" ? String(body).replace(/\r/g, "") : body;
+  dbg.entries.push({
+    ts: dbgStamp(),
+    kind,
+    body: clean,
+    hex: bytes && bytes.length ? dbgHexDump(bytes) : "",
+  });
+  if (dbg.entries.length > dbg.MAX) {
+    const drop = dbg.entries.length - dbg.MAX;
+    dbg.entries.splice(0, drop);
+    /* 已经渲染的行比数组还多时，必须整块重画，否则增量索引会错位 */
+    if (dbg.rendered > 0) dbg.rendered = Math.max(0, dbg.rendered - drop);
+  }
+  dbg.dirty = true;
+}
+
+function dbgWant(kind) {
+  const sel = dbgEl("dbgFilter");
+  /* 空串也当"全部": <select> 理论上总有默认值, 但异常情况下不该把所有行都过滤掉，
+     那会让调试页看起来"收不到数据"，反而更难查。 */
+  const f = sel && sel.value ? sel.value : "all";
+  if (f === "all") return true;
+  if (f === "error") return kind === "error";
+  return kind === f;
+}
+
+function dbgMakeRow(e) {
+  const row = document.createElement("div");
+  row.className = "dbg-row";
+  if (e.kind === "frame") row.classList.add("is-frame");
+  if (e.kind === "error") row.classList.add("is-error");
+
+  const ts = document.createElement("span");
+  ts.className = "dbg-ts";
+  ts.textContent = e.ts;
+
+  const tag = document.createElement("span");
+  const tagClass =
+    e.kind === "text" ? "dbg-tag-text" :
+    e.kind === "frame" ? "dbg-tag-frame" :
+    e.kind === "error" ? "dbg-tag-error" : "dbg-tag-info";
+  tag.className = "dbg-tag " + tagClass;
+  tag.textContent =
+    e.kind === "text" ? "TEXT" :
+    e.kind === "frame" ? "FRAME" :
+    e.kind === "error" ? "ERR" : "INFO";
+
+  const body = document.createElement("span");
+  body.className = "dbg-body";
+  body.textContent = e.body;
+  const hexChk = dbgEl("dbgHex");
+  if (hexChk && hexChk.checked && e.hex) {
+    const pre = document.createElement("span");
+    pre.className = "dbg-hex";
+    pre.textContent = e.hex;
+    body.appendChild(pre);
+  }
+
+  row.append(ts, tag, body);
+  return row;
+}
+
+/**
+ * 渲染。full=true 时整块重画（过滤条件变了、或数组被裁剪过）。
+ * 否则只追加"还没画过"的那部分 —— 3000 行全量重画会明显卡。
+ */
+function dbgRender(full) {
+  const logEl = dbgEl("dbgLog");
+  if (!logEl || dbg.paused) return;
+  if (full) {
+    logEl.textContent = "";
+    dbg.rendered = 0;
+  }
+  const frag = document.createDocumentFragment();
+  let shown = 0;
+  for (let i = dbg.rendered; i < dbg.entries.length; i++) {
+    const e = dbg.entries[i];
+    if (!dbgWant(e.kind)) continue;
+    frag.appendChild(dbgMakeRow(e));
+    shown++;
+  }
+  /* rendered 记的是"检查到数组哪个位置"，不是"画了多少行" —— 过滤会跳过条目 */
+  dbg.rendered = dbg.entries.length;
+  if (shown) logEl.appendChild(frag);
+
+  if (!logEl.childElementCount) {
+    logEl.innerHTML = '<div class="dbg-empty">还没有数据。连接接收端后，它发来的每一行/每一帧都会出现在这里。</div>';
+  }
+  const auto = dbgEl("dbgAutoScroll");
+  if (auto && auto.checked) {
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+  dbgUpdateStat();
+  dbg.dirty = false;
+}
+
+function dbgUpdateStat() {
+  const el = dbgEl("dbgStat");
+  if (!el) return;
+  if (!port) {
+    el.textContent = "未连接。连接接收端后这里会实时出现数据。";
+    return;
+  }
+  const bad = dbg.badFrames;
+  el.innerHTML =
+    `共 <span class="on">${dbg.bytes}</span> B · ` +
+    `<span class="on">${dbg.lines}</span> 行文本 · ` +
+    `<span class="on">${dbg.frames}</span> 帧 · ` +
+    `<span class="${bad ? "err" : ""}">${bad}</span> 个坏帧` +
+    (dbg.paused ? ' · <span class="warn">已暂停（仍在收集）</span>' : "");
+}
+
+/* 100 ms 节流：串口可能一秒几百行，逐条渲染会把主线程占死 */
+setInterval(() => {
+  if (dbg.dirty && !dbg.paused) dbgRender(false);
+}, 100);
+
+const dbgPauseBtn = dbgEl("dbgPause");
+if (dbgPauseBtn) {
+  dbgPauseBtn.addEventListener("click", () => {
+    dbg.paused = !dbg.paused;
+    dbgPauseBtn.textContent = dbg.paused ? "继续" : "暂停";
+    dbgPauseBtn.classList.toggle("primary", dbg.paused);
+    if (!dbg.paused) dbgRender(true); /* 恢复时补上暂停期间的内容 */
+    dbgUpdateStat();
+  });
+}
+
+document.getElementById("dbgClear")?.addEventListener("click", () => {
+  dbg.entries.length = 0;
+  dbg.rendered = 0;
+  dbg.bytes = dbg.lines = dbg.frames = dbg.badFrames = 0;
+  const logEl = dbgEl("dbgLog");
+  if (logEl) logEl.textContent = "";
+  dbgRender(true);
+});
+
+dbgEl("dbgFilter")?.addEventListener("change", () => dbgRender(true));
+dbgEl("dbgHex")?.addEventListener("change", () => dbgRender(true));
+
+document.getElementById("dbgExport")?.addEventListener("click", () => {
+  if (!dbg.entries.length) { log("没有可导出的数据"); return; }
+  const lines = dbg.entries.map((e) => {
+    const head = `[${e.ts}] ${e.kind.toUpperCase().padEnd(5)} ${e.body}`;
+    return e.hex ? `${head}\n    ${e.hex.split("\n").join("\n    ")}` : head;
+  });
+  const blob = new Blob([lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `zhiyan-serial-${new Date().toISOString().replace(/[:.]/g, "-")}.log`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  log(`已导出 ${dbg.entries.length} 条`);
+});
+
+/* 恢复上次选中的 tab（默认快捷键页） */
+try {
+  selectTab(localStorage.getItem(TAB_KEY) || "keys");
+} catch (_) {
+  selectTab("keys");
 }

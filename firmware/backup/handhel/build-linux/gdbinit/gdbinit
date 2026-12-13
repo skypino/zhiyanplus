@@ -1,0 +1,2 @@
+source /mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/gdbinit/symbols
+source /mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/gdbinit/connect

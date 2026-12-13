@@ -16,6 +16,8 @@ void radio_modem_boost(void);
 void radio_modem_unboost(void);
 bool radio_has_peer(void);
 void radio_get_peer(uint8_t mac[6]);
+/** 原子判断: 已配对且 peer 就是这个 mac (收包过滤用, 避免 has/get 之间的竞态)。 */
+bool radio_peer_matches(const uint8_t mac[6]);
 void radio_clear_peer(void);
 void radio_set_peer(const uint8_t mac[6]);
 bool radio_send(vk_pkt_type_t type, const void *payload, uint8_t len);

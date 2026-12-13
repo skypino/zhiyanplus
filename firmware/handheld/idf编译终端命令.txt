@@ -1,0 +1,5 @@
+. C:\Espressif\tools\Microsoft.v6.0.1.PowerShell_profile.ps1;
+cd E:\myproject\ESP32\zhiyan\zhiyan\firmware\handheld;
+idf.py build
+idf.py -p COMx flash
+idf.py -p COMx app-flash

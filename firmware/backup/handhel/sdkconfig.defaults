@@ -1,0 +1,49 @@
+# vibe_handheld — ESP32-S3 (N8R2, 8 MB flash), native ESP-IDF v6.0.1
+#
+# ASCII only: idf.py reads subprocess output with the system ANSI codepage on
+# Chinese Windows (see ESP32-MO-idf/WINDOWS_BUILD.md), so non-ASCII here is a
+# trap for the build console, not just for git.
+#
+# Each block keeps the behaviour the previous PlatformIO env provided; the old
+# source is named so it can be traced back. legacy-pio/platformio.ini is the
+# archived copy of that env.
+
+# ---- target ---------------------------------------------------------------
+CONFIG_IDF_TARGET="esp32s3"
+
+# ---- flash: 8 MB N8R2, QIO @80 MHz ---------------------------------------
+# (legacy-pio: board_upload.flash_size = 8MB, board_build.flash_mode = qio,
+#  board_build.f_flash = 80000000L)
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="8MB"
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+# ---- partition table: partitions.csv (nvs/phy_init/factory 3 MB) ---------
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# ---- console: USB Serial/JTAG -------------------------------------------
+# (legacy-pio: build_flags = -DCONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=1)
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# ---- CPU / FreeRTOS ------------------------------------------------------
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# ---- PSRAM: the N8R2 module has none ------------------------------------
+# CONFIG_SPIRAM is not set
+
+# ---- WiFi / ESP-NOW ------------------------------------------------------
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+# Required for ESP-NOW power save while not joined to an AP (eco mode).
+CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y
+# NOTE: CONFIG_ESPNOW_WIFI_STA_ENABLED does not exist in IDF v6.0.1
+# (it was dropped from esp_wifi/Kconfig); do not re-add it.
+
+# ---- BLE HID media mode (S3 is BLE only, no classic BT) -----------------
+CONFIG_BT_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=y
+CONFIG_BT_BLE_ENABLED=y
+CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y

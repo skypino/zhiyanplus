@@ -33,7 +33,7 @@
  * 新屏斜切花屏 / 发白时改 LCD_PANEL_VARIANT 后重烧。
  */
 #ifndef LCD_PANEL_VARIANT
-#define LCD_PANEL_VARIANT 0
+#define LCD_PANEL_VARIANT 1
 #endif
 #if LCD_PANEL_VARIANT == 0
 #define LCD_X_GAP 1

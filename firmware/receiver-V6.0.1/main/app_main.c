@@ -1,4 +1,5 @@
 #include "audio_ring.h"
+#include "chip_temp_monitor.h"
 #include "ota_relay.h"
 #include "radio.h"
 #include "status_led.h"
@@ -345,6 +346,14 @@ static void app_task(void *arg)
          *     1 s 的心跳完全够用，省下的空口全给 OTA 数据）。
          */
         const bool ota_run = ota_relay_active();
+
+        /*
+         * 片内温度：唯一的采样点，就在本任务里（Wi-Fi/ESP-NOW 回调与 ISR 一律不碰传感器）。
+         * 内部自己按 now 判断是否到点：OTA 期 1 s 一个点，空闲 4 s 一个点；没到点直接返回。
+         * 只采样/记录/预警，任何保护动作（重启/降频/停 flash 写）都不在这里做。
+         */
+        chip_temp_monitor_tick(t, ota_run);
+
         const uint32_t hb_period = ota_run ? (VK_HB_MS * 5u / 2u) : VK_HB_MS;
         if (rx_radio_has_peer() && (t - last_hb) > hb_period) {
             last_hb = t;
@@ -372,6 +381,17 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_init());
     } else {
         ESP_ERROR_CHECK(err);
+    }
+
+    /*
+     * 片内温度诊断：nvs 之后、任务启动之前装一次（驱动一次性 install/enable，
+     * 句柄常驻，之后只在 app_task 的 tick 里读）。装不上只是没有温度诊断，
+     * 其它功能照常启动 —— 所以这里只打日志，不 abort。
+     */
+    esp_err_t terr = chip_temp_monitor_init();
+    if (terr != ESP_OK) {
+        ESP_LOGW(TAG, "[THERM] sensor init failed: %s — 温度诊断关闭, 继续启动",
+                 esp_err_to_name(terr));
     }
 
     s_q = xQueueCreate(24, sizeof(rx_msg_t));

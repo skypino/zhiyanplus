@@ -19,9 +19,15 @@
  *
  * 【ACK 为什么不能在本任务/回调里直接发】
  *   ESP-NOW 的接收回调与发送完成回调都跑在同一个 WiFi 任务里。在接收回调里
- *   调用 radio_send() 会等 30 ms 的发送完成信号量 —— 而给信号量的回调正被自己
+ *   调用 radio_send() 会等上一包的发送完成 —— 而给"完成"的回调正被自己
  *   挡在后面, 于是必然超时、ACK 丢失, 接收端只能整块 (18 包) 重传。
- *   所以块 ACK / INFO 一律走 radio_send_async()（radio_tx 任务真正发送）。
+ *   所以块 ACK / INFO 一律走 radio_send_async_chan()（radio_tx 任务真正发送）：
+ *     · VK_PKT_OTA_ACK → RADIO_ASYNC_OTA_ACK：独占队列、FIFO、优先级最高，
+ *       顺序与本会话的块顺序严格一致，后到的 INFO/业务包抢不到它前面；
+ *       队列满时挤掉最旧的一条 ACK 而不是阻塞或静默丢，丢弃会计数
+ *       (radio_txq_stats：queued/dropped/evicted/peak)，串口日志可见。
+ *     · VK_PKT_OTA_INFO → RADIO_ASYNC_INFO：单槽合并，只保留最新状态快照，
+ *       永远不会占用块 ACK 的队列名额。
  *
  * 【会话代数 gen】
  *   OTA_BEGIN 里带的 gen 会记录在 s_gen 并回带进每条 ACK。接收端用它丢弃
@@ -32,6 +38,13 @@
  *   · 禁止进入 deep sleep —— 否则升级被腰斩
  *   · 关闭 eco 省电、RF 常开 —— 否则丢包率高到无法完成
  *   · 暂停音频上行 —— 音频会抢 ESP-NOW 带宽
+ *
+ * 【写入串行化】(本文件内部保证)
+ *   esp_ota_begin / write / end / abort、esp_partition_read(回读校验)、
+ *   esp_ota_set_boot_partition 全部只在 ota_wr 任务里执行, 并由 flash_enter()/
+ *   flash_exit() 守护: 非本任务上下文或重入会被拒绝并打 ERROR。
+ *   ABORT 与 FINISH 因此不可能并发进入 flash API —— 两者都是同一任务里的
+ *   两个阶段, ABORT 请求在回调/tick 侧只登记标志位。
  */
 
 /**

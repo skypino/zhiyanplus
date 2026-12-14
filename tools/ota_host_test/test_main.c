@@ -20,9 +20,13 @@
 #include "ota_relay.h"
 #include "vk_protocol.h"
 
+#include "chip_temp_monitor.h"
+#include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
 #include "radio.h"
+#include "status_led.h"
+#include "vk_usb.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -246,11 +250,21 @@ static pthread_mutex_t s_tx_m = PTHREAD_MUTEX_INITIALIZER;
 
 static volatile int s_nomem_all;       /* 1 = 之后所有发送都失败（模拟 TX buffer 池耗尽） */
 static volatile uint32_t s_tx_nomem_cnt;
+static volatile uint32_t s_tx_submit_cnt;
+static volatile int s_ota_active_flag;
+static volatile int s_ota_slow_us;      /* 每次 OTA 提交消耗的时间（模拟空口/回调慢） */
+static volatile int s_ota_fault_ms;     /* >0 时 OTA 提交直接失败并置 FAULT（模拟 radio FAULT） */
+static volatile int64_t s_ota_fault_until_us;
+static volatile rx_tx_state_t s_tx_state;
 
 bool rx_radio_has_peer(void) { return true; }
 void rx_radio_set_nvs_paused(bool paused) { (void)paused; }
 bool rx_radio_flush_peer(void) { return false; }
 bool rx_radio_tx_congested(void) { return false; }
+void rx_radio_set_ota_active_fn(bool (*fn)(void)) { (void)fn; }
+void rx_radio_set_ota_active(bool active) { s_ota_active_flag = active ? 1 : 0; }
+void rx_radio_tx_log_summary(const char *why) { (void)why; }
+rx_tx_state_t rx_radio_tx_state(void) { return s_tx_state; }
 uint32_t rx_radio_tx_ok(void) { return 0; }
 uint32_t rx_radio_tx_nomem(void) { return s_tx_nomem_cnt; }
 uint32_t rx_radio_tx_fail(void) { return 0; }
@@ -260,11 +274,21 @@ uint32_t rx_radio_tx_dropped_lowprio(void) { return 0; }
 uint32_t rx_radio_tx_inflight(void) { return 0; }
 int rx_radio_last_error(void) { return s_nomem_all ? -1 : 0; }
 
-bool rx_radio_send_prio(vk_pkt_type_t t, const void *p, uint8_t len, rx_tx_prio_t prio,
-                        uint32_t timeout_ms)
+void rx_radio_tx_stats(rx_tx_stats_t *out)
 {
-    (void)prio;
-    (void)timeout_ms;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->submitted = s_tx_submit_cnt;
+    out->cb_ok = s_tx_submit_cnt;
+    out->nomem = s_tx_nomem_cnt;
+    out->inflight = 0;
+    out->peak_inflight = 1;
+    out->mode_inflight = 1; /* 单包在途基线 */
+    out->last_err = s_nomem_all ? -1 : 0;
+}
+
+static bool tx_enqueue(vk_pkt_type_t t, const void *p, uint8_t len)
+{
     if (s_nomem_all) {
         s_tx_nomem_cnt++;
         return false;
@@ -279,12 +303,133 @@ bool rx_radio_send_prio(vk_pkt_type_t t, const void *p, uint8_t len, rx_tx_prio_
     x->len = len;
     if (len && p) memcpy(x->d, p, len);
     pthread_mutex_unlock(&s_tx_m);
+    s_tx_submit_cnt++;
     return true;
+}
+
+/* 单包在途同步提交的桩：宿主里没有真实回调，直接算"已回来且成功"，
+ * 但必须尊重 deadline（预算耗尽就返回 false，否则 ota_relay 的 deadline 逻辑测不到）。 */
+bool rx_radio_send_ota_sync(const void *payload, uint8_t len, int64_t deadline_us)
+{
+    /* FAULT 注入：窗口内一律失败（radio 真实行为：静默未满就 return false） */
+    if (s_ota_fault_ms > 0) {
+        if (s_ota_fault_until_us == 0) {
+            s_ota_fault_until_us = esp_timer_get_time() + (int64_t)s_ota_fault_ms * 1000;
+        }
+        if (esp_timer_get_time() < s_ota_fault_until_us) {
+            s_tx_state = RX_TX_STATE_FAULT;
+            return false;
+        }
+        s_ota_fault_until_us = 0;
+        s_ota_fault_ms = 0;
+        s_tx_state = RX_TX_STATE_OK;
+    }
+    /* 慢提交：模拟"提交 + 等回调"的真实耗时，但必须尊重 deadline */
+    if (s_ota_slow_us > 0) {
+        const int64_t t0 = esp_timer_get_time();
+        int64_t left = s_ota_slow_us;
+        if (deadline_us > 0) {
+            const int64_t budget = deadline_us - t0;
+            if (budget < left) {
+                left = budget;
+            }
+        }
+        if (left > 0) {
+            usleep((useconds_t)left);
+        }
+    }
+    if (deadline_us > 0 && esp_timer_get_time() >= deadline_us) {
+        return false; /* 预算已耗尽（radio 语义：false 且不判回调丢失） */
+    }
+    return tx_enqueue(VK_PKT_OTA_DATA, payload, len);
+}
+
+bool rx_radio_send_prio(vk_pkt_type_t t, const void *p, uint8_t len, rx_tx_prio_t prio,
+                        uint32_t timeout_ms)
+{
+    (void)prio;
+    (void)timeout_ms;
+    return tx_enqueue(t, p, len);
 }
 bool rx_radio_send(vk_pkt_type_t t, const void *p, uint8_t len)
 {
     return rx_radio_send_prio(t, p, len, RX_TX_PRIO_BEAT, 0);
 }
+
+/* ---- CDC 出站（契约 §3 的桩）---- */
+static vk_cdc_tx_stats_t s_cdc_stats;
+bool vk_usb_cdc_send_frame(const void *data, size_t len, uint32_t timeout_ms)
+{
+    (void)timeout_ms;
+    if (!data || len == 0) return false;
+    vk_usb_cdc_write(data, len);
+    s_cdc_stats.queued++;
+    s_cdc_stats.sent++;
+    return true;
+}
+void vk_usb_cdc_tx_stats(vk_cdc_tx_stats_t *out)
+{
+    if (out) *out = s_cdc_stats;
+}
+
+/* ---- 低功耗三件套的桩：只记调用次数，用来断言"进入/退出配对" ---- */
+static volatile int s_led_ota_state;
+static volatile int s_led_on_calls;
+static volatile int s_led_off_calls;
+static volatile int s_pwr_enter_calls;
+static volatile int s_pwr_exit_calls;
+static volatile int s_pwr_state;   /* 1 = 处于 OTA 功率档 */
+static volatile int s_pwr_fail;    /* 1 = 注入 enter 失败 */
+
+void status_led_set_ota_mode(bool on)
+{
+    if (on && !s_led_ota_state) {
+        s_led_ota_state = 1;
+        s_led_on_calls++;
+    } else if (!on && s_led_ota_state) {
+        s_led_ota_state = 0;
+        s_led_off_calls++;
+    }
+}
+bool status_led_ota_mode(void) { return s_led_ota_state != 0; }
+
+esp_err_t rx_radio_ota_power_enter(void)
+{
+    if (s_pwr_state) return 0;              /* 幂等 */
+    if (s_pwr_fail) return 0x103;           /* 注入失败：不得置位 */
+    s_pwr_state = 1;
+    s_pwr_enter_calls++;
+    return 0;
+}
+esp_err_t rx_radio_ota_power_exit(void)
+{
+    if (!s_pwr_state) return 0;
+    s_pwr_state = 0;
+    s_pwr_exit_calls++;
+    return 0;
+}
+int rx_radio_tx_power_get(void) { return s_pwr_state ? RECEIVER_OTA_TX_POWER_QDBM : 0; }
+void rx_radio_log_ota_stats(const char *why) { (void)why; }
+
+/* ---- 温度模块的桩（真实实现在 chip_temp_monitor.c，需要 tsens 驱动）---- */
+static float s_fake_die = 48.5f;
+bool chip_temp_monitor_get_snapshot(chip_temp_snapshot_t *out)
+{
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    out->valid = true;
+    out->die_c = s_fake_die;
+    out->max_die_c = s_fake_die + 1.5f;
+    out->min_die_c = s_fake_die - 2.0f;
+    out->sample_time_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    out->sample_count = 7;
+    out->last_error = 0;
+    out->rise_60s_c = 0.5f;
+    return true;
+}
+void chip_temp_monitor_tick(uint32_t now_ms, bool ota_active) { (void)now_ms; (void)ota_active; }
+void chip_temp_log_ota_diag(const char *prefix) { (void)prefix; }
+esp_err_t chip_temp_monitor_init(void) { return 0; }
 
 /* ============================ 测试夹具 ============================ */
 
@@ -443,6 +588,9 @@ static rack_t s_racks[8192];
 static volatile int s_rack_n;
 static pthread_mutex_t s_rack_m = PTHREAD_MUTEX_INITIALIZER;
 static int s_stat_seen, s_bad_rx_crc, s_text_bytes;
+/* 最后一帧 STAT 的原始载荷（T22 用它核对生产端/消费端偏移表） */
+static uint8_t s_last_stat[160];
+static int s_last_stat_n;
 
 static void web_decode_poll(void)
 {
@@ -503,6 +651,8 @@ static void web_decode_poll(void)
                     pthread_mutex_unlock(&s_rack_m);
                 } else if (hdr[0] == 0x82) {
                     s_stat_seen++;
+                    s_last_stat_n = (need <= sizeof(s_last_stat)) ? (int)need : -1;
+                    if (s_last_stat_n > 0) memcpy(s_last_stat, pay, (size_t)need);
                 }
                 st = 0;
             }
@@ -983,6 +1133,142 @@ int main(void)
         const int rc_big = run_ota(s_ref_len, 4);
         s_ref_len = save_len;
         CHECK(rc_big == 0 && s_sim_bad_data == 0, "T21 64 块 / 256 KB 长跑（STAT 与水位路径全覆盖）");
+    }
+
+    /* ---------- T23 块 deadline 贯穿：慢空口下必须按预算收场 ---------- */
+    {
+        /* 18 包 × 400 ms = 7.2 s > 6 s 块预算。若 deadline 没贯穿到分包循环，
+         * 接收端会一直发到 7.2 s，web 的 8 s 就会先响；正确行为是 ≈6 s 时
+         * 主动回 FAIL（status=1）并保留会话。 */
+        uint8_t pay[BLK + 8];
+        uint8_t st = 0xFF;
+        put32(pay, s_ref_len);
+        put32(pay + 4, vk_crc32(s_ref, s_ref_len));
+        put32(pay + 8, 1);
+        put16(pay + 12, BLK);
+        emit(0x01, pay, 14, 8);
+        const int start_ok = wait_ack(0, &st, 12000) && st == 0;
+
+        s_ota_slow_us = 400000; /* 400 ms/包 */
+        const int64_t t_send = ms_now();
+        put16(pay, 0);
+        memcpy(pay + 2, s_ref, BLK);
+        emit(0x02, pay, (uint16_t)(BLK + 2), 8);
+        const int got = wait_ack(0, &st, 12000);
+        const int64_t cost_ms = ms_now() - t_send;
+        s_ota_slow_us = 0;
+        emit(0x04, NULL, 0, 4);
+        usleep(200000);
+        printf("   [t23] start=%d ack=%d status=%u cost=%lld ms (预算 6000)\n", start_ok, got, st,
+               (long long)cost_ms);
+        /* 预算 6000 + 收尾余量；绝不能跑到 18×400=7200 ms 之后 */
+        CHECK(start_ok && got && st == 1 && cost_ms <= 6500,
+              "T23 慢空口(400ms/包)：不拖到 7.2 s，按预算收场并回 FAIL（上界断言）");
+    }
+
+    /* ---------- T22 STAT 布局契约（80 B，Web otaParseStat 的偏移表） ---------- */
+    {
+        /* 让接收端在会话进行中吐一帧 STAT：发满 OTA_STAT_EVERY 块太慢，
+         * 这里直接发一次 CHUNK 触发，会话态下 uart_stat 会在 START 后调用一次。 */
+        uint8_t pay[BLK + 8];
+        uint8_t st = 0xFF;
+        put32(pay, s_ref_len);
+        put32(pay + 4, vk_crc32(s_ref, s_ref_len));
+        put32(pay + 8, 1);
+        put16(pay + 12, BLK);
+        emit(0x01, pay, 14, 6);
+        const int ok = wait_ack(0, &st, 12000) && st == 0;
+        usleep(300000);
+        /* web_decode_poll() 已经把所有 rx 帧解过了，这里直接用捕获到的最后一帧 STAT */
+        web_decode_poll();
+        const int stat_len = s_last_stat_n;
+        const int state_at8 = (stat_len > 8) ? s_last_stat[8] : -1;
+        const int mode_inflight_at76 =
+            (stat_len >= 80) ? (int)(s_last_stat[76] | (s_last_stat[77] << 8) |
+                                     (s_last_stat[78] << 16) |
+                                     ((uint32_t)s_last_stat[79] << 24))
+                             : -1;
+        emit(0x04, NULL, 0, 6);
+        usleep(200000);
+        printf("   [t22] stat_len=%d state=%d mode_inflight=@76:%d\n", stat_len, state_at8,
+               mode_inflight_at76);
+        CHECK(ok && stat_len == 80 && (state_at8 == 1 || state_at8 == 2) && mode_inflight_at76 == 1,
+              "T22 STAT 布局 80 B：state@8 / mode_inflight@76（与 Web 解析表一致）");
+    }
+
+    /* ---------- T24 无线 FAULT：等恢复后重试，不烧重传次数 ---------- */
+    {
+        uint8_t pay[BLK + 8];
+        uint8_t st = 0xFF;
+        put32(pay, s_ref_len);
+        put32(pay + 4, vk_crc32(s_ref, s_ref_len));
+        put32(pay + 8, 1);
+        put16(pay + 12, BLK);
+        emit(0x01, pay, 14, 8);
+        const int start_ok = wait_ack(0, &st, 12000) && st == 0;
+
+        /* 只 FAULT 1.2 s：若接收端把它当"重传失败"立刻烧完 3 次，就会回 FAIL；
+         * 正确行为是等 ~500 ms 再看一眼，恢复后这一块仍然成功。 */
+        s_ota_fault_ms = 1200;
+        put16(pay, 0);
+        memcpy(pay + 2, s_ref, BLK);
+        emit(0x02, pay, (uint16_t)(BLK + 2), 8);
+        const int got = wait_ack(0, &st, 15000);
+        s_ota_fault_ms = 0;
+        s_ota_fault_until_us = 0;
+        s_tx_state = RX_TX_STATE_OK;
+        emit(0x04, NULL, 0, 4);
+        usleep(200000);
+        printf("   [t24] start=%d ack=%d status=%u (0=OK 说明等到了恢复)\n", start_ok, got, st);
+        CHECK(start_ok && got && st == 0,
+              "T24 无线 FAULT 1.2 s：等恢复后本块成功（TXFAIL 不吃重传次数）");
+    }
+
+    /* ---------- T25 低功耗三件套的进入/退出配对（LED + 发射功率） ---------- */
+    {
+        uint8_t pay[BLK + 8];
+        uint8_t st = 0xFF;
+        put32(pay, s_ref_len);
+        put32(pay + 4, vk_crc32(s_ref, s_ref_len));
+        put32(pay + 8, 1);
+        put16(pay + 12, BLK);
+
+        /* ① 一次完整会话：进入一次、退出一次 */
+        const int led_on0 = s_led_on_calls, led_off0 = s_led_off_calls;
+        const int pwr_in0 = s_pwr_enter_calls, pwr_out0 = s_pwr_exit_calls;
+        const int rc_ok = run_ota(s_ref_len, 6);
+        const bool paired_ok = (s_led_on_calls - led_on0) == 1 && (s_led_off_calls - led_off0) == 1 &&
+                               (s_pwr_enter_calls - pwr_in0) == 1 &&
+                               (s_pwr_exit_calls - pwr_out0) == 1 && !s_led_ota_state && !s_pwr_state;
+
+        /* ② ABORT 中途取消：也必须退出一次，且不重复 */
+        emit(0x01, pay, 14, 6);
+        const int start2 = wait_ack(0, &st, 12000) && st == 0;
+        const bool in_ota = s_led_ota_state == 1 && s_pwr_state == 1;
+        emit(0x04, NULL, 0, 4);
+        emit(0x04, NULL, 0, 4); /* 幂等：第二个 ABORT 不应再退出一次 */
+        usleep(250000);
+        const bool paired_abort = start2 && in_ota && !s_led_ota_state && !s_pwr_state;
+
+        /* ③ 功率设置失败注入：会话语义不受影响（LED 仍全灭、退出仍配对） */
+        s_pwr_fail = 1;
+        const int led_on1 = s_led_on_calls;
+        emit(0x01, pay, 14, 6);
+        const int start3 = wait_ack(0, &st, 12000) && st == 0;
+        const bool led_off_despite_pwr_fail = s_led_ota_state == 1 && (s_led_on_calls - led_on1) == 1;
+        emit(0x04, NULL, 0, 4);
+        usleep(250000);
+        s_pwr_fail = 0;
+        const bool cleaned = !s_led_ota_state && !s_pwr_state;
+
+        printf("   [t25] led_on+%d led_off+%d pwr_in+%d pwr_out+%d | state led=%d pwr=%d\n",
+               s_led_on_calls - led_on0, s_led_off_calls - led_off0,
+               s_pwr_enter_calls - pwr_in0, s_pwr_exit_calls - pwr_out0, s_led_ota_state,
+               s_pwr_state);
+        printf("   [t25] pair_ok=%d abort_pair=%d pwr_fail_led_off=%d cleaned=%d\n", paired_ok,
+               paired_abort, led_off_despite_pwr_fail, cleaned);
+        CHECK(rc_ok == 0 && paired_ok && paired_abort && led_off_despite_pwr_fail && cleaned,
+              "T25 OTA 期间 LED 全灭+功率进入/退出严格配对（含取消与设置失败）");
     }
 
     /* ---------- T15 崩溃取证结构没被写坏 ---------- */

@@ -67,7 +67,16 @@ uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
      TUD_AUDIO20_MIC_ONE_CH_DESC_LEN)
 
 uint8_t const desc_fs_configuration[] = {
-    TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, 0x00, 100),
+        /*
+     * bMaxPower: 申报 500 mA（USB 2.0 总线供电设备上限；宏内部 /2 写成 250）。
+     *
+     * 原来是 100 mA —— 这个设备同时跑 Wi-Fi（ESP-NOW 连发，峰值数百 mA）、
+     * USB CDC/HID 和 UAC 麦克风，100 mA 既不真实，也会让部分主机/带电源管理的
+     * Hub 真的按 100 mA 限流或反复重协商；那条路径上的电压跌落会被记成
+     * PANIC/UNKNOWN，看起来像"软件崩溃"，实际是供电不足。
+     * 申报真实需求不会让设备更耗电，只是不再被主机误限。
+     */
+    TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, 0x00, 500),
     TUD_CDC_DESCRIPTOR(ITF_NUM_CDC, 4, EPNUM_CDC_NOTIF, 8, EPNUM_CDC_OUT, EPNUM_CDC_IN, 64),
     TUD_HID_DESCRIPTOR(ITF_NUM_HID, 5, false, sizeof(desc_hid_report), EPNUM_HID, CFG_TUD_HID_EP_BUFSIZE, 10),
     TUD_AUDIO20_MIC_ONE_CH_DESCRIPTOR(

@@ -2,6 +2,7 @@ set(srcs
     "app_main.c"
     "radio.c"
     "audio_ring.c"
+    "chip_temp_monitor.c"
     "ota_relay.c"
     "status_led.c"
     "usb/usb_descriptors.c"
@@ -24,6 +25,10 @@ idf_component_register(
     PRIV_REQUIRES
         esp_driver_gpio
         esp_driver_rmt
+        # 片内温度传感器驱动（driver/temperature_sensor.h）。v5.4+ 起它从 "driver"
+        # 伞组件独立成 esp_driver_tsens；只有 chip_temp_monitor.c 用，所以放 PRIV_REQUIRES
+        # （chip_temp_monitor.h 对外只暴露 esp_err.h/stdbool/stdint，不泄漏驱动头文件）。
+        esp_driver_tsens
         esp_hw_support
         espressif__tinyusb
         espressif__led_strip

@@ -1329,37 +1329,114 @@ const OTA_T_FINISH = 0x03;
 const OTA_T_ABORT = 0x04;
 const OTA_T_ACK = 0x81;
 const OTA_T_STAT = 0x82;
-/* 超时要覆盖接收端自己的重传预算，否则会亲手掐死整次会话：
- *   CHUNK 的 ACK 不是「一块传完就回」，接收端要拆 18 个 ESP-NOW 包、按自己的
- *   超时重发（最坏 3 次 × 2 s ≈ 6 s）才拿到手持端确认。web 等不足 6 s 就会误判
- *   超时、重发同一 seq；而接收端对已确认块的重复 CHUNK 只能丢弃，几轮下来整次
- *   会话会被它判死。所以这里取 8 s（> 6 s 的最坏值），代价只是「真断链时多等一会」。
- * START 要等 esp_ota_begin；FINISH 要等手持端整包 CRC32 + 切分区，给足 30 s。 */
-/*
- * START 的等待预算必须覆盖接收端的擦除等待。
- * 接收端发 BEGIN 后等手持端 esp_ota_begin 完成, 单次预算 8 s;
- * 原来这里只等 5 s, 擦除稍慢就抛"接收端没有回 ACK"并发 ABORT,
- * 与接收端还在等待的状态互相打架 —— 表现为"刚开始升级就失败"。
- * 25 s 覆盖接收端最坏 8 s×3 次重试（最坏 24 s） + 余量。
+/* ===================== 三端等待预算（web > 接收端 > 手持端） =====================
+ * 流控是「发一块、等这块的 ACK、再发下一块」。CHUNK 的 ACK 不是「一块传完就回」：
+ * 接收端要拆 18 个 ESP-NOW 包、按自己的超时重发、还要等手持端写 flash 才回。
+ * web 等不足这个预算就会误判超时、重发同一 seq；而接收端对已确认块的重复 CHUNK
+ * 只能丢弃，几轮下来整次会话会被它判死。START 同理：它要等 esp_ota_begin 擦除，
+ * 原来只等 5 s，擦除稍慢就抛"接收端没有回 ACK"并 ABORT，与接收端仍在等待的状态
+ * 互相打架 —— 表现正是"刚开始升级就失败"。
+ *
+ * 核算式（每个 web 预算 = 接收端预算 + 余量，余量硬下限 OTA_MARGIN_MIN = 1 s，
+ * 契约 docs/OTA_STABILITY_CONTRACT.md §5.5 要求所有等待都有绝对 deadline）：
+ *   接收端预算           取值                     web 预算            余量
+ *   BEGIN（含 3 次重试）  20000                    25000               5000
+ *   单块（时间闸门）       6000（OTA_BLOCK_BUDGET_MS，A2 维护）  8000    2000
+ *   FINISH（END+INFO）   16000                    30000              14000
+ * 注意：不能用 "3 × 1500 + 15 × 100" 去推单块预算 —— 那个式子漏了发送时间，
+ * 单包最坏 370 ms × 18 包 × 3 轮 ≈ 20 s，会倒挂。
+ * 任何一端改这些数字都必须重算这张表；otaAssertBudgets() 会在页面初始化时按同样
+ * 公式核对另一头万一有人只改了一边，差额不足就直接打到调试页。
  */
+const OTA_RX_BEGIN_BUDGET = 20000; /* 接收端 BEGIN 最坏预算（A2 侧算出来的 3×8 s 级） */
+const OTA_RX_BLOCK_BUDGET = 6000; /* 接收端单块时间闸门 OTA_BLOCK_BUDGET_MS（A2 维护） */
+const OTA_RX_FINISH_BUDGET = 16000; /* 接收端 FINISH：END 8 s + INFO 2 s + 6 s */
+const OTA_MARGIN_MIN = 1000; /* 余量硬下限：接收端还在重试时 web 绝不能先弃权 */
 const OTA_START_TIMEOUT = 25000;
 const OTA_ACK_TIMEOUT = 8000;
 const OTA_FINISH_TIMEOUT = 30000;
-/*
- * 三端最坏等待必须满足：web > 接收端 > 手持端。接收端侧（ota_relay.c）实际预算：
- *   BEGIN : 3 × 5000 + 50 × 100                      = 20.0 s   < 25 s START
- *   块    : 接收端有 OTA_BLOCK_BUDGET_MS = 6.0 s 的**时间闸门**（含 18 包发送、
- *           重传与 BUSY 等待），到点先给结论      → 6.0 s < 8 s ACK
- *           注意：不能按 "3 × 1500 + 15 × 100" 推算 —— 那个式子漏了发送时间，
- *           单包最坏 370 ms × 18 包 × 3 轮 ≈ 20 s，会倒挂。
- *   FINISH: 8000 + 2000(INFO) + 6000                 = 16.0 s   < 30 s FINISH
- * 手持端侧：esp_ota_begin(擦首扇区) < 5 s；写一块 20~40 ms；esp_ota_end + CRC32 回读
- *           1.7 MB ≈ 1~2 s < 8 s END 预算。
- * 任何一端改动这些常量都必须重算这张表，否则就是"接收端还在重试、web 已经 ABORT"。
- */
-/* 等待结果里的两个本地哨兵：其余数字都是接收端给的 status（0=OK, 1=重试） */
+
+/* 等待结果里的本地哨兵：其余数字都是接收端给的 status（0=OK, 1=重试） */
 const OTA_WAIT_TIMEOUT = -1;
 const OTA_WAIT_ABORTED = -2;
+/** 接收端自己报的会话状态从 receiving/verifying 跳回 idle：它丢了这次会话。 */
+const OTA_WAIT_DEVICE_RESET = -3;
+
+/* ============================ 失败分类 ============================
+ * 只显示"升级失败"等于把三端、四步的区别全抹平，现场无法定位。每个 kind 都必须
+ * 对应**观察到的证据**，不许凭空猜设备状态：
+ *   START_TIMEOUT          等 ACK(0) 等满 25 s（接收端没收到 START，或擦除超预算）
+ *   ACK_TIMEOUT            某块第 N 次等待 ACK(seq) 等满 8 s
+ *   FINISH_TIMEOUT         FINISH 后 30 s 没有最终 ACK(totalBlocks)
+ *   DEVICE_BUSY            START 被 status≠0 拒绝，且 STAT.state≠0（已有会话在跑）
+ *   CHUNK_RETRY_EXHAUSTED  同一 seq 发满 3 次仍没拿到 status=0
+ *   DEVICE_FAIL            接收端明确回 status≠0/1（校验失败、状态不对等）
+ *   ABORT_REQUESTED        用户点了取消
+ *   PORT_DISCONNECTED      串口没了（拔线 / 端口被抢 / 用户断开）
+ *   DEVICE_REBOOT          设备从 USB 上消失，或 STAT.state 跳回 idle（接收端重启）
+ *   LOCAL_ERROR            浏览器侧异常（文件读失败、写串口 reject 等）
+ */
+const OTA_ERR = {
+  START_TIMEOUT: "START_TIMEOUT",
+  ACK_TIMEOUT: "CHUNK_ACK_TIMEOUT",
+  FINISH_TIMEOUT: "FINISH_TIMEOUT",
+  BUSY: "DEVICE_BUSY",
+  RETRY_EXHAUSTED: "CHUNK_RETRY_EXHAUSTED",
+  DEVICE_FAIL: "DEVICE_REPORTS_FAIL",
+  ABORT: "ABORT_REQUESTED",
+  DISCONNECTED: "PORT_DISCONNECTED",
+  REBOOT: "DEVICE_REBOOT_DETECTED",
+  LOCAL: "LOCAL_ERROR",
+};
+
+const OTA_ERR_LABEL = {
+  START_TIMEOUT: "START 超时",
+  CHUNK_ACK_TIMEOUT: "块 ACK 超时",
+  FINISH_TIMEOUT: "FINISH 超时",
+  DEVICE_BUSY: "设备忙（已有会话）",
+  CHUNK_RETRY_EXHAUSTED: "相同 seq 重发次数用尽",
+  DEVICE_REPORTS_FAIL: "设备报失败",
+  ABORT_REQUESTED: "已取消",
+  PORT_DISCONNECTED: "串口断开",
+  DEVICE_REBOOT_DETECTED: "设备重启",
+  LOCAL_ERROR: "本地错误",
+};
+
+function otaFail(kind, detail) {
+  const err = new Error(detail || OTA_ERR_LABEL[kind] || String(kind));
+  err.kind = kind || OTA_ERR.LOCAL;
+  return err;
+}
+
+/** 把任意异常收敛成 {kind, label, detail, text}：UI、日志、调试页共用一份口径。 */
+function otaDescribeError(e) {
+  const kind = (e && e.kind) || OTA_ERR.LOCAL;
+  const label = OTA_ERR_LABEL[kind] || kind;
+  const detail = e && e.message ? String(e.message) : "";
+  return {
+    kind,
+    label,
+    detail,
+    text: `${label}（${kind}）${detail ? " · " + detail : ""}`,
+  };
+}
+
+/** 按同样公式核对 web 与接收端的预算差：只报不改，改哪头都要人来判断。 */
+function otaAssertBudgets() {
+  const rows = [
+    ["START", OTA_START_TIMEOUT, OTA_RX_BEGIN_BUDGET],
+    ["块 ACK", OTA_ACK_TIMEOUT, OTA_RX_BLOCK_BUDGET],
+    ["FINISH", OTA_FINISH_TIMEOUT, OTA_RX_FINISH_BUDGET],
+  ];
+  for (const [name, web, rx] of rows) {
+    if (web - rx < OTA_MARGIN_MIN) {
+      dbgPush(
+        "error",
+        `等待预算倒挂：${name} web=${web} ms，接收端=${rx} ms，余量 ${web - rx} ms < ${OTA_MARGIN_MIN} ms`
+      );
+    }
+  }
+}
 
 /** CRC32 IEEE（反射多项式 0xEDB88320，init/final 取反）——与接收端/手持端同算法。
  *  用查表：整包 1.6 MB 要算一遍，实时计算要多花一个数量级的 CPU 时间。 */
@@ -1431,8 +1508,19 @@ const ota = {
   writeChain: Promise.resolve(),
   /** 同一 seq 出现第二个等待者的次数（诊断用，正常应为 0）。 */
   dupWaiters: 0,
-  stat: null, /* 最近一帧 STAT：{ sent, acked, state } */
+  /** 最近一帧 STAT：{ sent, acked, state, len, cdc, radio, raw }；扩展字段缺失为 null */
+  stat: null,
   rxBadFrames: 0,
+  /** 这次会话的失败原因（OTA_ERR.*），由 cancel / 断线 / 状态跳变写入。 */
+  failKind: null,
+  /** FINISH 帧已经写出去：此后不允许再发 ABORT（会把已写完的镜像中途废掉）。 */
+  finishInFlight: false,
+  /** 端口没了：新挂的等待者立刻拿 ABORTED，不再空等超时。 */
+  sessionDead: false,
+  /** 至少见过一次 STAT.state = receiving/verifying（"状态跳回 idle"才算重启证据）。 */
+  statSeenLive: false,
+  /** 收到过、但没有对应等待者的 ACK 数（迟到/重复，诊断用）。 */
+  strayAcks: 0,
 };
 
 function otaSleep(ms) {
@@ -1445,14 +1533,20 @@ function otaAckKey(seq) {
   return `seq:${seq | 0}`;
 }
 
-/** 等某个 ACK。resolve 值：0/1/其它 status，或 OTA_WAIT_TIMEOUT / OTA_WAIT_ABORTED。
- *  定时器在 resolve 时清掉，避免上传结束后还留一堆待触发的 timeout。
+/** 等某个 ACK。resolve 值：0/1/其它 status，或 OTA_WAIT_TIMEOUT / OTA_WAIT_ABORTED /
+ *  OTA_WAIT_DEVICE_RESET。定时器在 resolve 时清掉，避免上传结束后还留一堆待触发的 timeout。
  *
  *  同一个 seq 不允许有第二个未完成的等待者：
  *  旧实现直接 set() 覆盖，前一个 Promise 就永远悬着（它的 timeout 到时只会
  *  delete 掉**新**等待者的 key，两个都拿不到结果）。重发同一块时必然踩到这条，
- *  表现是"界面卡在等 ACK，设备其实早就回过了"。这里先结掉旧的再挂新的。 */
+ *  表现是"界面卡在等 ACK，设备其实早就回过了"。这里先结掉旧的再挂新的。
+ *
+ *  端口已经没了（sessionDead）时立刻返回 ABORTED：否则断线后新挂的等待者会
+ *  挂满整个超时预算 —— 那就是"断线后残留 Promise"的另一半。 */
 function otaWaitAck(seq, ms) {
+  if (ota.sessionDead) {
+    return Promise.resolve(OTA_WAIT_ABORTED);
+  }
   const key = otaAckKey(seq);
   const prev = ota.waiters.get(key);
   if (prev) {
@@ -1470,6 +1564,16 @@ function otaWaitAck(seq, ms) {
   });
 }
 
+/** 结掉某个 seq 的等待者（写串口失败时用，避免残留一个空等满预算的定时器）。 */
+function otaDropWaiter(seq, value) {
+  const key = otaAckKey(seq);
+  const w = ota.waiters.get(key);
+  if (!w) return;
+  clearTimeout(w.timer);
+  ota.waiters.delete(key);
+  w.resolve(value);
+}
+
 function otaReleaseWaiters(value) {
   for (const [, w] of ota.waiters) {
     clearTimeout(w.timer);
@@ -1477,6 +1581,7 @@ function otaReleaseWaiters(value) {
   }
   ota.waiters.clear();
 }
+
 
 /**
  * 写一帧到串口。
@@ -1488,16 +1593,37 @@ function otaReleaseWaiters(value) {
  * ABORT 被幂等忽略），要么 FINISH 根本没发出去。
  */
 function otaWriteFrame(type, payload) {
-  if (!writer) return Promise.reject(new Error("串口已断开"));
+  if (!writer) return Promise.reject(otaFail(OTA_ERR.DISCONNECTED, "串口已断开"));
   const frame = buildOtaFrame(type, payload);
   const next = ota.writeChain.then(() => writer.write(frame));
   ota.writeChain = next.catch(() => {});
   return next;
 }
 
-/** ABORT 幂等：取消时先发一次，catch 里兜底再调用一次也不会重复发。 */
+/**
+ * 发一帧并等它的 ACK。返回值 = status 或三个哨兵之一。
+ *
+ * 顺序是「先挂等待者、再写帧」：ACK 有可能在 write 的 promise 结算前就回来，
+ * 顺序反过来会白等一个完整超时。反过来的代价是：write 失败时刚挂的等待者没人
+ * 认领 —— 所以这里在 catch 里显式把它结掉，而不是留给超时定时器（断线后残留
+ * Promise 就是这么来的）。
+ */
+async function otaSendAndWait(type, payload, seq, ms) {
+  const wait = otaWaitAck(seq, ms);
+  try {
+    await otaWriteFrame(type, payload);
+  } catch (e) {
+    otaDropWaiter(seq, OTA_WAIT_ABORTED);
+    throw otaFail(OTA_ERR.DISCONNECTED, `写串口失败：${e?.message || e}`);
+  }
+  return await wait;
+}
+
+/** ABORT 幂等：取消时先发一次，catch 里兜底再调用一次也不会重复发。
+ *  FINISH 已在途时**不**发：接收端此刻在等手持端整包校验，ABORT 会把一个
+ *  已经写完、CRC 已经对的镜像中途废掉（这是"取消和 FINISH 交叉"最坏的一种）。 */
 async function otaSendAbort() {
-  if (!writer || ota.abortSent) return;
+  if (!writer || ota.abortSent || ota.finishInFlight) return;
   ota.abortSent = true;
   try {
     await otaWriteFrame(OTA_T_ABORT, null);
@@ -1505,6 +1631,103 @@ async function otaSendAbort() {
     /* 端口可能已经没了 —— 接收端有自己的 5 s 无数据超时兜底 */
   }
 }
+
+/* 接收端 ota_relay.c 的 ota_blk_result_t（A2 维护）：status 只有 0/1，块失败的原因
+ * 靠这个字节单独上报。值顺序与固件枚举一一对应，改了要两边一起改。 */
+const OTA_BLK_LABEL = {
+  0: "手持端已确认",
+  1: "接收端单块预算耗尽",
+  2: "无线提交失败",
+  3: "手持端没回 ACK",
+  4: "手持端明确 FAIL",
+  5: "手持端 BUSY 卡死",
+  6: "手持端反复要求重传",
+  7: "BEGIN 阶段未确认（擦除/应答）", // 与接收端 ota_blk_result_t 的 7 对齐
+};
+
+/**
+ * STAT 载荷兼容解析（全小端）。短包 = 旧格式，长包 = 带扩展；字段缺失一律 null，
+ * 绝不当错误处理 —— 接收端和网页不一定是同一次编译。
+ *
+ *   +0  sent  u32   +4  acked u32   +8  state u8      旧格式，共 9 B
+ *   +9  blkResult u8   （ota_blk_result_t，最近一次块失败原因；0 = 还没失败过）
+ *   +10 flags    u8     bit0 legacy（手持端从不回带 gen，代数校验降级）
+ *                       bit1 连续失败 ≥ 2 块   bit2 无线 TX 处于 FAULT
+ *   +11 保留     0
+ *   ---- 以下为"若继续追加才有"的预留段（按长度探测，没有就是 null）----
+ *   +12 cdc.queued/sent/dropped/shortWrites/lockTimeouts 5×u32（契约 §3）
+ *   +32 radio.* 12×u32（契约 §1 rx_tx_stats_t，lastErr 为 i32）
+ *
+ * 注意 blkResult 是"接收端最近一次上报的块结论"，不保证正好属于当前这块
+ * （接收端只在成功块计数到点和连续失败时才补发 STAT）。所以它只用来做**线索**，
+ * 不用来判断某一块的成败 —— 块的成败只认 ACK(seq, status)。
+ */
+function otaParseStat(payload) {
+  const n = payload.byteLength;
+  if (n < 9) return null;
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const u8 = (off) => (n > off ? payload[off] : null);
+  const u32 = (off) => (n >= off + 4 ? dv.getUint32(off, true) : null);
+  const i32 = (off) => (n >= off + 4 ? dv.getInt32(off, true) : null);
+  const flags = u8(10);
+  const st = {
+    sent: dv.getUint32(0, true),
+    acked: dv.getUint32(4, true),
+    state: payload[8],
+    len: n,
+    blkResult: u8(9),
+    flags,
+    legacy: flags != null && (flags & 0x01) !== 0,
+    blkFailStreak: flags != null && (flags & 0x02) !== 0,
+    txFault: flags != null && (flags & 0x04) !== 0,
+    cdc: null,
+    radio: null,
+    raw: payload.slice(),
+  };
+  if (n >= 32) {
+    st.cdc = {
+      queued: u32(12),
+      sent: u32(16),
+      dropped: u32(20),
+      shortWrites: u32(24),
+      lockTimeouts: u32(28),
+    };
+  }
+  if (n >= 80) {
+    st.radio = {
+      submitted: u32(32),
+      cbOk: u32(36),
+      cbFail: u32(40),
+      nomem: u32(44),
+      slotTimeout: u32(48),
+      cbLost: u32(52),
+      droppedLowprio: u32(56),
+      inflight: u32(60),
+      peakInflight: u32(64),
+      lastErr: i32(68),
+      maxWaitUs: u32(72),
+      modeInflight: u32(76),
+    };
+  }
+  return st;
+}
+
+/** 把最近一帧 STAT 压成一句人能读的线索，贴在失败原因后面（没有就空串）。 */
+function otaStatHint() {
+  const s = ota.stat;
+  if (!s) return "";
+  const bits = [];
+  /* blkResult = 0 表示"还没失败过"，对一次失败来说是没有信息量的，别写进去 */
+  if (s.blkResult) {
+    bits.push(`接收端最近块结论=${OTA_BLK_LABEL[s.blkResult] || s.blkResult}`);
+  }
+  if (s.blkFailStreak) bits.push("连续失败≥2 块");
+  if (s.txFault) bits.push("无线 TX 处于 FAULT");
+  if (s.legacy) bits.push("手持端代数校验降级");
+  if (s.cdc && s.cdc.dropped) bits.push(`CDC 丢帧 累计${s.cdc.dropped}`);
+  return bits.join("，");
+}
+
 
 /** 接收方向组帧完成后进这里（由 cdcFeed 调用）。 */
 function handleOtaFrame(type, payload) {
@@ -1516,23 +1739,54 @@ function handleOtaFrame(type, payload) {
        FINISH 的结论，就会把一次失败的块传输误报成「升级完成」。 */
     const key = otaAckKey(seq);
     const w = ota.waiters.get(key);
-    if (!w) return; /* 迟到的重复 ACK：丢掉，不能影响下一块 */
+    if (!w) {
+      /* 迟到的重复 ACK：丢掉，不能影响下一块。只记诊断，不当失败。 */
+      if (ota.running) {
+        ota.strayAcks++;
+        dbgPush("error", `收到 ACK(seq=${seq}, status=${status})，但没有在等这个号`);
+      }
+      return;
+    }
     clearTimeout(w.timer);
     ota.waiters.delete(key);
     w.resolve(status);
     return;
   }
-  if (type === OTA_T_STAT && payload.length >= 9) {
-    const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-    ota.stat = {
-      sent: dv.getUint32(0, true),
-      acked: dv.getUint32(4, true),
-      state: payload[8],
-    };
+  if (type === OTA_T_STAT) {
+    const st = otaParseStat(payload);
+    if (!st) {
+      ota.rxBadFrames++;
+      dbgPush("error", `STAT 载荷只有 ${payload.length} B（至少 9 B），按坏帧丢弃`);
+      return;
+    }
+    const prevDropped = ota.stat && ota.stat.cdc ? ota.stat.cdc.dropped : null;
+    ota.stat = st;
+    if (st.state === 1 || st.state === 2) ota.statSeenLive = true;
+    /* 接收端自己上报的 CDC 丢帧增长：这是"ACK 迟迟不来"最直接的解释证据。 */
+    if (st.cdc && prevDropped != null && st.cdc.dropped > prevDropped) {
+      dbgPush(
+        "error",
+        `接收端 CDC 丢帧 +${st.cdc.dropped - prevDropped}（累计 ${st.cdc.dropped}` +
+          `，short=${st.cdc.shortWrites}，lock=${st.cdc.lockTimeouts}）`
+      );
+    }
+    /* 状态跳变 = 接收端丢了这次会话（重启 / 被 ABORT / 被新 START 抢占）。
+       只有"我们自己见过 receiving/verifying"之后才算证据，避免开局 state=0 误判；
+       我们自己发的 ABORT 也会让它回 idle，所以那种情况不算。 */
+    if (ota.running && !ota.finishInFlight && !ota.abortSent && ota.statSeenLive && st.state === 0) {
+      ota.failKind = OTA_ERR.REBOOT;
+      /* 两个出口都要按：等待中的那块由 DEVICE_RESET 立刻唤醒；如果这一帧正好落在
+         两块之间（没人登记等待者），靠 cancelFlag 让主循环在下一块开头就停手 ——
+         否则它会继续发下一块，再白等满 3 个 ACK 超时才报"块超时"，把真正的原因埋掉。 */
+      ota.cancelFlag = true;
+      otaReleaseWaiters(OTA_WAIT_DEVICE_RESET);
+      dbgPush("error", "STAT.state 从 receiving/verifying 跳回 idle：接收端会话已丢失");
+    }
     return;
   }
   /* 未知 type：忽略。可能是接收端未来加的字段，不该因为它中断本次升级。 */
 }
+
 
 /* —— 进度展示 —— */
 
@@ -1637,20 +1891,46 @@ function otaSyncButtons() {
   }
 }
 
-/** 断线：把所有在等的 ACK 解掉，主循环立刻退回可重试状态。 */
-function otaOnDisconnect() {
-  if (!ota.running) {
+/** 断线：把所有在等的 ACK 解掉，主循环立刻退回可重试状态。
+ *
+ *  kind 由现场证据决定：serial 的 disconnect 事件（设备从 USB 上消失）→ 设备重启；
+ *  用户点断开 / 写失败 → 串口断开。第二次调用不再覆盖第一次的结论，否则
+ *  "设备重启"会被后续的 disconnect() 降级成"串口断开"，现场就查不下去了。
+ */
+function otaOnDisconnect(kind) {
+  const why = kind || OTA_ERR.DISCONNECTED;
+  if (ota.sessionDead) {
     otaReleaseWaiters(OTA_WAIT_ABORTED);
     return;
   }
-  ota.cancelFlag = true;
+  ota.sessionDead = true;
+  if (ota.running) {
+    ota.cancelFlag = true;
+    ota.failKind = ota.failKind || why;
+    otaSetLine(
+      why === OTA_ERR.REBOOT
+        ? "接收端从 USB 上消失（重启或拔线）：升级已中断，重新连接后重试"
+        : "串口已断开，升级中止（重新连接后可重试）",
+      "error"
+    );
+  }
   otaReleaseWaiters(OTA_WAIT_ABORTED);
-  otaSetLine("串口已断开，升级中止（重新连接后可重试）", "error");
 }
 
 function otaCancel() {
   if (!ota.running) return;
+  /* CANCEL 与 FINISH 交叉：FINISH 已经发出去，接收端正在等手持端整包校验。
+     这时候发 ABORT 会把一个已经写完、CRC 已经对的镜像中途废掉，比"多等一会"
+     糟得多。所以取消在这一刻只是"我不再催"，不改变设备侧动作。 */
+  if (ota.finishInFlight) {
+    otaSetLine("FINISH 已发出（整包校验中）：不发 ABORT，等设备结论");
+    log("取消被忽略：FINISH 已在途，等设备最终结论");
+    otaSyncButtons();
+    return;
+  }
+  if (ota.cancelFlag) return;
   ota.cancelFlag = true;
+  ota.failKind = OTA_ERR.ABORT;
   otaSetLine("正在取消…");
   /* 先解掉等待者让主循环立刻退出，再通知接收端；顺序反了会白等一个 ACK 超时 */
   otaReleaseWaiters(OTA_WAIT_ABORTED);
@@ -1693,6 +1973,11 @@ async function otaUpload() {
   ota.running = true;
   ota.cancelFlag = false;
   ota.abortSent = false;
+  ota.failKind = null;
+  ota.finishInFlight = false;
+  ota.sessionDead = false;
+  ota.statSeenLive = false;
+  ota.strayAcks = 0;
   ota.total = total;
   ota.totalBlocks = Math.ceil(total / OTA_BLOCK);
   ota.ackedBytes = 0;
@@ -1718,7 +2003,7 @@ async function otaUpload() {
     const buf = new Uint8Array(await file.arrayBuffer());
     const crc = crc32Of(buf);
     ota.crc32 = crc;
-    if (ota.cancelFlag) throw new Error("已取消");
+    if (ota.cancelFlag) throw otaFail(OTA_ERR.ABORT, "读取文件期间已取消");
     otaSetLine(`CRC32 ${crc.toString(16).padStart(8, "0").toUpperCase()} · 发送 START…`);
 
     /* START：total_size u32, crc32 u32, version u32, block_size u16 */
@@ -1729,12 +2014,32 @@ async function otaUpload() {
     dv.setUint32(8, version, true);
     dv.setUint16(12, OTA_BLOCK, true);
     /* 文档 §6：START 的应答是 ACK(0) —— 和第一块复用同一个 seq 号，因为两者不会同时在途 */
-    const startWait = otaWaitAck(0, OTA_START_TIMEOUT);
-    await otaWriteFrame(OTA_T_START, startPayload);
-    const st = await startWait;
-    if (st === OTA_WAIT_ABORTED) throw new Error("已取消");
-    if (st === OTA_WAIT_TIMEOUT) throw new Error("接收端没有回 ACK（25 s 超时）");
-    if (st !== 0) throw new Error(`接收端拒绝 START（status=${st}）`);
+    const st = await otaSendAndWait(OTA_T_START, startPayload, 0, OTA_START_TIMEOUT);
+    if (st === OTA_WAIT_ABORTED) {
+      throw otaFail(ota.failKind || OTA_ERR.ABORT, "START 阶段会话已中止");
+    }
+    if (st === OTA_WAIT_DEVICE_RESET) {
+      throw otaFail(OTA_ERR.REBOOT, "START 阶段 STAT.state 跳回 idle（接收端重启或会话被终止）");
+    }
+    if (st === OTA_WAIT_TIMEOUT) {
+      const hint = otaStatHint();
+      throw otaFail(
+        OTA_ERR.START_TIMEOUT,
+        `${OTA_START_TIMEOUT / 1000} s 内没有 ACK(0)：接收端没收到 START，或擦除等待超出预算` +
+          (hint ? `（${hint}）` : "")
+      );
+    }
+    if (st !== 0) {
+      /* status≠0 是"设备拒绝"。是不是"已有会话在跑"，看它自己上报的 STAT.state：
+         有正在跑的会话 → 设备忙；没有 → 就是明确的失败。不猜。 */
+      const busy = ota.stat && ota.stat.state !== 0;
+      throw otaFail(
+        busy ? OTA_ERR.BUSY : OTA_ERR.DEVICE_FAIL,
+        busy
+          ? `ACK(0) status=${st}，且 STAT.state=${ota.stat.state}（接收端已有会话在跑）`
+          : `ACK(0) status=${st}（START 被拒绝）`
+      );
+    }
 
     /* 速度从这里开始算，前面那段是本地 CRC32 时间 */
     ota.startedAt = performance.now();
@@ -1744,37 +2049,73 @@ async function otaUpload() {
       const off = seq * OTA_BLOCK;
       const view = buf.subarray(off, Math.min(off + OTA_BLOCK, total));
       let ok = false;
-      let lastAckText = "—";
+      let lastKind = null;
+      let lastDetail = "—";
       for (let attempt = 1; attempt <= OTA_MAX_RETRY && !ok; attempt++) {
-        if (ota.cancelFlag) throw new Error("已取消");
+        if (ota.cancelFlag) throw otaFail(ota.failKind || OTA_ERR.ABORT, "已取消");
         const payload = new Uint8Array(2 + view.length);
         payload[0] = seq & 0xff;
         payload[1] = (seq >> 8) & 0xff;
         payload.set(view, 2);
-        /* 先挂等待者、再写帧：ACK 有可能在 write 的 promise 结算前就回来，
-           顺序反过来会白等一个完整超时。 */
-        const wait = otaWaitAck(seq, OTA_ACK_TIMEOUT);
-        await otaWriteFrame(OTA_T_CHUNK, payload);
-        const ack = await wait;
-        if (ack === OTA_WAIT_ABORTED) throw new Error("已取消");
-        lastAckText = ack === OTA_WAIT_TIMEOUT ? "ACK 超时" : `status=${ack}`;
+        /* 重发必须复用同一个 seq：接收端按 seq 认"这块是不是已经确认过"，
+           换号会让它把重发当成新块，凭空再写一次 flash 并把进度推错。
+         * 挂等待者/写帧的顺序在 otaSendAndWait 里已经处理好了。 */
+        const ack = await otaSendAndWait(OTA_T_CHUNK, payload, seq, OTA_ACK_TIMEOUT);
+        if (ack === OTA_WAIT_ABORTED) {
+          throw otaFail(ota.failKind || OTA_ERR.ABORT, `第 ${seq} 块等待期间会话中止`);
+        }
+        if (ack === OTA_WAIT_DEVICE_RESET) {
+          throw otaFail(
+            OTA_ERR.REBOOT,
+            `第 ${seq} 块等待期间 STAT.state 跳回 idle（接收端重启或会话被终止）`
+          );
+        }
         if (ack === 0) {
           ok = true;
           break;
         }
+        if (ack === OTA_WAIT_TIMEOUT) {
+          lastKind = OTA_ERR.ACK_TIMEOUT;
+          lastDetail = `ACK(seq=${seq}) 等了 ${OTA_ACK_TIMEOUT / 1000} s 没到`;
+        } else if (ack === 1) {
+          /* status=1 = "这一块重来"，属于正常流控，重发同一 seq。
+             原因不在 status 里：接收端把它放在 STAT 的 blkResult 字节（最近一次上报）。
+             有证据就归到更具体的类别（设备忙 / 设备报失败），没有就保持"重发用尽"。 */
+          const br = ota.stat ? ota.stat.blkResult : null;
+          const why = br != null && OTA_BLK_LABEL[br] ? OTA_BLK_LABEL[br] : "未上报原因";
+          lastDetail = `接收端要求重发（status=1 · ${why}）`;
+          if (br === 5) lastKind = OTA_ERR.BUSY;
+          else if (br === 4) lastKind = OTA_ERR.DEVICE_FAIL;
+          else lastKind = null;
+        } else {
+          lastKind = OTA_ERR.DEVICE_FAIL;
+          lastDetail = `接收端回 ACK(seq=${seq}, status=${ack})`;
+        }
         if (attempt < OTA_MAX_RETRY) {
           ota.retries++;
-          const why = ack === OTA_WAIT_TIMEOUT ? "ACK 超时" : `接收端要求重试(status=${ack})`;
-          otaSetLine(`第 ${seq} 块${why}，第 ${attempt + 1} 次重发…`);
+          otaSetLine(`第 ${seq} 块：${lastDetail} → 第 ${attempt + 1} 次重发（同 seq）…`);
           /* 退避一下再压同一块：立刻重发往往还在同一段空中干扰里 */
           await otaSleep(80 * attempt);
         }
       }
       if (!ok) {
-        throw new Error(
-          `第 ${seq} 块重发 ${OTA_MAX_RETRY} 次仍失败（最后一次 ${lastAckText}）`
+        /* 终局分类按"证据强度"排：设备明确说忙/失败 > 一直没回 ACK > 只说"重来"。 */
+        const kind =
+          lastKind === OTA_ERR.BUSY
+            ? OTA_ERR.BUSY
+            : lastKind === OTA_ERR.DEVICE_FAIL
+              ? OTA_ERR.DEVICE_FAIL
+              : lastKind === OTA_ERR.ACK_TIMEOUT
+                ? OTA_ERR.ACK_TIMEOUT
+                : OTA_ERR.RETRY_EXHAUSTED;
+        const hint = otaStatHint();
+        throw otaFail(
+          kind,
+          `第 ${seq} 块用同一个 seq 发了 ${OTA_MAX_RETRY} 次仍失败；最后一次：${lastDetail}` +
+            (hint ? `（${hint}）` : "")
         );
       }
+      /* 进度只在拿到 status=0 之后推进：ACK 超时/失败绝不能算作已传输 */
       ota.ackedBytes = off + view.length;
       otaRenderProgress();
       const line = $("otaLine");
@@ -1784,15 +2125,41 @@ async function otaUpload() {
       }
     }
 
+    /* 块发完了，但用户可能正好在这一刻点了取消：那就别再发 FINISH 了 ——
+       发出去就变成"接收端开始整包校验，web 却已经报取消"。 */
+    if (ota.cancelFlag) throw otaFail(ota.failKind || OTA_ERR.ABORT, "发完最后一块后收到取消");
+
     /* FINISH 的确认 seq 约定为「总块数」（最后一块的下一号），这样迟到的块 ACK 不会
        冒充最终结论。接收端的 ACK(fin) 必须按这个号回，否则这里会超时。 */
     otaSetLine("已发完，等待手持端整包校验…");
-    const finWait = otaWaitAck(ota.totalBlocks, OTA_FINISH_TIMEOUT);
-    await otaWriteFrame(OTA_T_FINISH, null);
+    const finSeq = ota.totalBlocks;
+    const finWait = otaWaitAck(finSeq, OTA_FINISH_TIMEOUT);
+    try {
+      await otaWriteFrame(OTA_T_FINISH, null);
+      /* 从这里开始不允许再发 ABORT（见 otaSendAbort / otaCancel） */
+      ota.finishInFlight = true;
+    } catch (e) {
+      otaDropWaiter(finSeq, OTA_WAIT_ABORTED);
+      throw otaFail(OTA_ERR.DISCONNECTED, `FINISH 写串口失败：${e?.message || e}`);
+    }
     const fin = await finWait;
-    if (fin === OTA_WAIT_ABORTED) throw new Error("已取消");
-    if (fin === OTA_WAIT_TIMEOUT) throw new Error("FINISH 后 30 s 没有最终 ACK");
-    if (fin !== 0) throw new Error(`最终校验失败或接收端中止（status=${fin}）`);
+    if (fin === OTA_WAIT_ABORTED) {
+      throw otaFail(ota.failKind || OTA_ERR.ABORT, "FINISH 等待期间会话中止");
+    }
+    if (fin === OTA_WAIT_DEVICE_RESET) {
+      throw otaFail(OTA_ERR.REBOOT, "FINISH 等待期间 STAT.state 跳回 idle（接收端重启或会话被终止）");
+    }
+    if (fin === OTA_WAIT_TIMEOUT) {
+      const hint = otaStatHint();
+      throw otaFail(
+        OTA_ERR.FINISH_TIMEOUT,
+        `FINISH 后 ${OTA_FINISH_TIMEOUT / 1000} s 没有最终 ACK(seq=${finSeq})` +
+          (hint ? `（${hint}）` : "")
+      );
+    }
+    if (fin !== 0) {
+      throw otaFail(OTA_ERR.DEVICE_FAIL, `最终校验失败（ACK seq=${finSeq} status=${fin}）`);
+    }
 
     ota.ackedBytes = total;
     ota.speedKbs = 0;
@@ -1805,20 +2172,30 @@ async function otaUpload() {
     );
     log("固件升级完成");
   } catch (e) {
-    const msg = e?.message || String(e);
-    otaSetLine(`升级中止：${msg}`, "error");
-    log(`升级中止：${msg}`);
-    /* 任何失败都告诉接收端收摊：它那边还在等下一块，不能让它挂在那儿 */
-    await otaSendAbort();
+    const info = otaDescribeError(e);
+    const text = `升级中止 · ${info.text}`;
+    otaSetLine(text, "error");
+    log(text);
+    dbgPush("error", text);
+    /* 任何失败都告诉接收端收摊：它那边还在等下一块，不能让它挂在那儿。
+       但端口已经没了（断开/重启）、或 FINISH 已在途时不能发。 */
+    if (info.kind !== OTA_ERR.DISCONNECTED && info.kind !== OTA_ERR.REBOOT) {
+      await otaSendAbort();
+    }
   } finally {
     ota.running = false;
+    ota.finishInFlight = false;
+    /* 清 waiter + 定时器：任何残留的 Promise 都会在事后触发 UI 更新 */
     otaReleaseWaiters(OTA_WAIT_ABORTED);
     otaRenderProgress();
     setOtaBusy(false);
     if (writer) {
       /* 上传期间设备可能吐过文本行（比如它自己的 OTA 日志），别让它们污染下一条命令 */
       clearCdcForCmd();
+      /* 收尾必须把状态轮询与 cdcDrain 接回来，否则连接看起来还活着、UI 却不刷新了 */
       startStatusPoll();
+    } else {
+      stopStatusPoll();
     }
   }
 }
@@ -1852,11 +2229,14 @@ function otaWireUi() {
   });
   $("otaStart")?.addEventListener("click", () => {
     otaUpload().catch((err) => {
-      otaSetLine(`升级中止：${err?.message || err}`, "error");
-      log(String(err?.message || err));
+      const info = otaDescribeError(err);
+      otaSetLine(`升级中止 · ${info.text}`, "error");
+      log(info.text);
     });
   });
   $("otaCancel")?.addEventListener("click", () => otaCancel());
+  /* 初始化就核对一次三端等待预算：常量被改坏（web 先于接收端弃权）会立刻出现在调试页 */
+  otaAssertBudgets();
   otaSyncButtons();
   otaRenderProgress();
 }
@@ -2034,6 +2414,17 @@ function wireUi() {
   $("btnDisconnect")?.addEventListener("click", () => {
     disconnect().catch((e) => log(String(e)));
   });
+  /* 设备从 USB 上消失（接收端重启 → CDC 重新枚举，或用户拔线）：这是 Chrome 能给
+   * 我们的最硬的证据，比"等到写失败"早得多。升级进行中时按"设备重启"归类，
+   * 否则只当普通断线（otaOnDisconnect 内部按 running 决定是否覆盖失败原因）。 */
+  if ("serial" in navigator && typeof navigator.serial.addEventListener === "function") {
+    navigator.serial.addEventListener("disconnect", (ev) => {
+      const gone = ev && ev.target ? ev.target : null;
+      if (!gone || gone !== port) return;
+      otaOnDisconnect(ota.running ? OTA_ERR.REBOOT : OTA_ERR.DISCONNECTED);
+      disconnect({ silent: true }).catch(() => {});
+    });
+  }
   $("btnPickPort")?.addEventListener("click", () => connect({ forcePick: true }));
   $("btnLoad").addEventListener("click", () => loadFromDevice().catch((e) => log(String(e))));
   $("btnSave").addEventListener("click", () => saveToDevice().catch((e) => log(String(e))));

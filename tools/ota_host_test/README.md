@@ -36,7 +36,18 @@ OTA_TEST_VERBOSE=1 ./tools/ota_host_test/run.sh   # 同时打印 ota_relay 的�
 | T5 | 接收端发出的每一帧 CRC16 都正确（web 侧独立实现解码） |
 | T15 | `ota_relay_report_last_crash()` 冒烟——**信息项，不计入断言**（原来写成恒真断言，复核后改掉） |
 
-合计 **20 条断言**（T15 为信息项）。
+| **T23** | 慢空口（400 ms/包）：不拖到 7.2 s，按预算收场并回 FAIL（**上界**断言） |
+| **T24** | 无线 FAULT 1.2 s：不烧重传次数，等恢复后本块仍成功 |
+
+| **T25** | OTA 期间 LED 全灭 + 发射功率进入/退出严格配对（含中途取消、功率设置失败注入） |
+
+合计 **24 条断言**（T15 为信息项）。
+
+> **已知覆盖缺口（独立审计 A7 指出）**：`send_block()` 里"剩余预算 < `OTA_PKT_MIN_BUDGET_MS`(150 ms)
+> 就不再提交下一包"这道闸门，以及"radio 判回调丢失 300 ms > 调用方切片 120 ms"这一条，
+> 目前只有代码级验证，没有断言守护 —— 宿主桩的"提交"是零耗时，构造不出"预算只剩 1 ms
+> 时提交"的场景。T23 只守住了上界（不会越跑到 7.2 s）。要补这一条，需要让桩模拟
+> 真实回调延迟分布（可注入 0~350 ms），属于后续工作。
 
 手持端模拟器现在会按 `firmware/handheld/main/backend/ota_client.c` 的行为回
 OK / BUSY / RETRY / FAIL，并在 BEGIN 阶段模拟"分区还在擦 → BUSY"；
@@ -75,6 +86,7 @@ cc -std=gnu11 -O1 -w -Itools/ota_host_test/stubs \
 |---|---|
 | 去掉 `gen` 校验 + 会话中 START 的 teardown | T10、T12 |
 | 去掉"已确认块去重" | T20、T21 |
+| 去掉 `OTA_TXFAULT_MAX_WAIT`（TXFAIL 立刻烧完次数） | T24 |
 | RETRY 不再整块重发 | T18 |
 
 原版 **20 条断言全绿**。

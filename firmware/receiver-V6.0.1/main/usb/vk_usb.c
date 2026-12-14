@@ -63,9 +63,65 @@ static bool nvs_write_allowed(void)
 
 static usb_phy_handle_t s_phy;
 static SemaphoreHandle_t s_hid_mu;
-/* CDC TX 的互斥：文本日志（usb/app 任务）和 OTA 二进制帧（ota 任务）都会写，
- * 一帧二进制 ACK 被文本插进去就等于双方都解析失败 —— 那一块会白等 2 s 超时。 */
-static SemaphoreHandle_t s_cdc_mu;
+
+/* ======================= CDC 出站队列（单写者 TX 任务） =======================
+ * 契约：docs/OTA_STABILITY_CONTRACT.md §3。
+ *
+ * 为什么必须是队列，而不是"抢锁直接写"：
+ *   · 旧实现拿 50 ms 互斥锁，抢不到就整帧丢掉。抢锁的对手恰好是每块都会刷的
+ *     文本日志，所以 OTA 的 ACK/STAT 有两种死法：被锁挡掉整帧丢、或被文本插进
+ *     半帧。两种都表现为"Web 干等到 ACK 超时"，而接收端认为自己已经回过了。
+ *   · tud_cdc_write 在宿主没及时取走时是短写（TX FIFO 只有 256 B），边写边等
+ *     要占着锁 20 ms —— 持锁期间所有日志都在排队，越堵越糟。
+ *
+ * 现在的模型：
+ *   唯一写入者 = cdc_tx_task。生产者（usb/ota/app 任务）只做一次 µs 级入队：
+ *   OTA 通道 4 槽 × 128 B，TEXT 通道 8 槽 × 64 B；出队时 OTA 恒优先于 TEXT。
+ *   记录是"先拷贝出队、再写 FIFO"，所以一帧在写的过程中不可能被改写或拆散 ——
+ *   半帧在这条路径上不可达。文本可以拆成多条记录（它本来就是按行重组的），
+ *   二进制帧一条记录一帧，超长整帧拒绝而不是截断。
+ *
+ * RAM 代价（接收端无 PSRAM，DIRAM 已用 ~117 KB / 341 KB）：
+ *   OTA 槽 4×128 + len 4×2      =  520 B
+ *   TEXT 槽 8×64 + len 8×1      =  520 B
+ *   环下标 6×1 + 统计 20 + 杂项 20 =   46 B
+ *   小计（静态）：               = 1086 B
+ *   cdc_tx_task 栈              = 3072 B
+ *   TCB（xTaskCreate 内部堆）     ≈  600 B
+ *   ----------------------------------------
+ *   合计 ≈ 4.7 KB，占 DIRAM ≈ 1.4%。想再省就砍 TEXT 槽（日志可丢），
+ *   OTA 槽不要再减：4 槽 = 允许 3 帧在途（ACK/STAT 突发）加一帧正在写。
+ */
+#define VK_CDC_OTA_SLOTS      4u    /* OTA 帧槽数：不可静默丢，宁少勿滥 */
+#define VK_CDC_OTA_SLOT_BYTES 128u  /* ≥ ACK(10) / STAT(16+扩展≈80) 的整帧长 */
+#define VK_CDC_TXT_SLOTS      8u    /* 文本日志槽：可丢，够吸收突发即可 */
+#define VK_CDC_TXT_SLOT_BYTES 64u
+/* 生产者拿槽位的绝对上限：OTA 给 20 ms（≈ 一个 USB 帧时间 + 余量）。 */
+#define VK_CDC_OTA_WAIT_MS        20u
+/* 文本也给 1 个 tick：命令回执（S= / K= / B=）本身走这条通道，0 等待会让一次
+ * 锁碰撞就吃掉一整行回执，web 端 readUntil 只能等到超时。1 ms 有界、够用。 */
+#define VK_CDC_TXT_WAIT_MS        1u
+/* 一条记录写进 TinyUSB FIFO 的绝对预算。二进制帧给足（宿主慢不能丢帧），
+ * 文本给 50 ms（丢了只是少一行日志）。 */
+#define VK_CDC_OTA_WRITE_MS       250u
+#define VK_CDC_TXT_WRITE_MS       50u
+/* 一次文本调用最多占几个槽：vk_usb_cdc_printf 的 buf 是 192 B → 3 槽。 */
+#define VK_CDC_TXT_MAX_RECORDS    4u
+/* 未 mounted / 队列满的告警节流：UART 日志自己也会抢 CPU，别刷成雪崩。 */
+#define VK_CDC_LOG_MIN_GAP_MS     1000u
+
+static SemaphoreHandle_t s_cdc_tx_mu; /* 只保护两个槽环，持锁时间 = 一次 memcpy */
+static uint8_t s_cdc_ota_buf[VK_CDC_OTA_SLOTS][VK_CDC_OTA_SLOT_BYTES];
+static uint16_t s_cdc_ota_len[VK_CDC_OTA_SLOTS];
+static uint8_t s_cdc_ota_head, s_cdc_ota_tail, s_cdc_ota_count;
+static uint8_t s_cdc_txt_buf[VK_CDC_TXT_SLOTS][VK_CDC_TXT_SLOT_BYTES];
+static uint8_t s_cdc_txt_len[VK_CDC_TXT_SLOTS];
+static uint8_t s_cdc_txt_head, s_cdc_txt_tail, s_cdc_txt_count;
+static TaskHandle_t s_cdc_tx_task;
+static vk_cdc_tx_stats_t s_cdc_stats;
+static uint32_t s_cdc_log_ms;      /* 上一次告警的时间戳（节流用） */
+static uint32_t s_cdc_ota_dropped; /* 细分计数：只进日志，不进契约结构体 */
+static uint32_t s_cdc_txt_dropped;
 static uint32_t s_unix;
 static bool s_time_from_host; /* CDC T this USB session — NVS restore is not wall clock */
 static uint8_t s_bl_duty = VK_BL_DEFAULT;
@@ -612,35 +668,313 @@ void vk_usb_cdc_printf(const char *fmt, ...)
     vk_usb_cdc_write(buf, (size_t)n);
 }
 
-void vk_usb_cdc_write(const void *data, size_t len)
-{
-    if (data == NULL || len == 0 || !tud_mounted()) {
-        return;
-    }
-    /* 文本和 OTA 二进制帧可能同时到达这里，整帧不能被交叉写入。
-     * 拿不到锁（极端情况）就整帧丢掉：半帧比丢帧更糟。 */
-    const bool lock = (s_cdc_mu != NULL) && (xSemaphoreTake(s_cdc_mu, pdMS_TO_TICKS(50)) == pdTRUE);
-    if (s_cdc_mu != NULL && !lock) {
-        ESP_LOGW(TAG, "cdc write dropped (%u B) — tx busy", (unsigned)len);
-        return;
-    }
+/* ---- CDC 出站：入队侧 -------------------------------------------------- */
 
-    const uint8_t *p = (const uint8_t *)data;
-    size_t off = 0;
-    /* TX FIFO 只有 256 B，宿主没及时取走时 tud_cdc_write 会短写。二进制 ACK 被
-     * 截断等于让 web 白等一次块超时，所以这里补写完（有界，最多约 20 ms）。 */
-    for (uint8_t i = 0; i < 20u && off < len; i++) {
-        off += tud_cdc_write(p + off, (uint32_t)(len - off));
-        tud_cdc_write_flush();
-        if (off < len) {
-            vTaskDelay(1);
+static bool cdc_log_allowed(void)
+{
+    /* 无符号减法自带回绕处理：esp_timer_get_time() 每 49.7 天回绕一次也成立 */
+    const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    if ((uint32_t)(now - s_cdc_log_ms) < VK_CDC_LOG_MIN_GAP_MS) {
+        return false;
+    }
+    s_cdc_log_ms = now;
+    return true;
+}
+
+static void cdc_tx_kick(void)
+{
+    if (s_cdc_tx_task != NULL) {
+        xTaskNotifyGive(s_cdc_tx_task);
+    }
+}
+
+/* 槽环的入队：拿锁 → 有空槽就拷一条记录 → 放锁。超时返回 false（调用者已计数）。 */
+static bool cdc_push(vk_cdc_chan_t ch, const uint8_t *p, size_t len, uint32_t wait_ms)
+{
+    if (s_cdc_tx_mu == NULL || p == NULL || len == 0) {
+        return false;
+    }
+    const int64_t deadline = esp_timer_get_time() + (int64_t)wait_ms * 1000;
+    for (;;) {
+        uint32_t left_ms = 0;
+        const int64_t left_us = deadline - esp_timer_get_time();
+        if (left_us > 0) {
+            left_ms = (uint32_t)(left_us / 1000);
+            if (left_ms == 0) {
+                left_ms = 1; /* 还剩 <1 ms：按一个 tick 试，不忙等 */
+            }
         }
+        const bool got = (xSemaphoreTake(s_cdc_tx_mu, pdMS_TO_TICKS(left_ms)) == pdTRUE);
+        if (!got) {
+            s_cdc_stats.lock_timeouts++;
+            return false;
+        }
+        bool pushed = false;
+        if (ch == VK_CDC_CH_OTA) {
+            if (len <= VK_CDC_OTA_SLOT_BYTES && s_cdc_ota_count < VK_CDC_OTA_SLOTS) {
+                const uint8_t i = s_cdc_ota_head;
+                memcpy(s_cdc_ota_buf[i], p, len); /* 锁内只有这一次拷贝（≤128 B） */
+                s_cdc_ota_len[i] = (uint16_t)len;
+                s_cdc_ota_head = (uint8_t)((i + 1u) % VK_CDC_OTA_SLOTS);
+                s_cdc_ota_count++;
+                s_cdc_stats.queued++;
+                pushed = true;
+            }
+        } else {
+            if (len <= VK_CDC_TXT_SLOT_BYTES && s_cdc_txt_count < VK_CDC_TXT_SLOTS) {
+                const uint8_t i = s_cdc_txt_head;
+                memcpy(s_cdc_txt_buf[i], p, len);
+                s_cdc_txt_len[i] = (uint8_t)len;
+                s_cdc_txt_head = (uint8_t)((i + 1u) % VK_CDC_TXT_SLOTS);
+                s_cdc_txt_count++;
+                s_cdc_stats.queued++;
+                pushed = true;
+            }
+        }
+        xSemaphoreGive(s_cdc_tx_mu);
+        if (pushed) {
+            cdc_tx_kick();
+            return true;
+        }
+        /* 槽环满：还有预算就放掉锁睡 1 ms 再来（让 TX 任务把队列抽走） */
+        if (esp_timer_get_time() >= deadline) {
+            s_cdc_stats.lock_timeouts++;
+            return false;
+        }
+        vTaskDelay(1);
+    }
+}
+
+/* 契约入口：二进制帧。整帧进、整帧出；超长帧拒绝（绝不截断成半帧）。 */
+bool vk_usb_cdc_send_frame(const void *data, size_t len, uint32_t timeout_ms)
+{
+    if (data == NULL || len == 0) {
+        return false;
+    }
+    if (len > VK_CDC_OTA_SLOT_BYTES) {
+        s_cdc_stats.dropped++;
+        s_cdc_ota_dropped++;
+        ESP_LOGE(TAG, "cdc ota frame %u B > slot %u — refused whole", (unsigned)len,
+                 (unsigned)VK_CDC_OTA_SLOT_BYTES);
+        return false;
+    }
+    if (!tud_mounted()) {
+        /* USB 没 mounted：入队视为丢弃（计数），不阻塞 —— 宿主收不到，等也没意义 */
+        s_cdc_stats.dropped++;
+        s_cdc_ota_dropped++;
+        if (cdc_log_allowed()) {
+            ESP_LOGW(TAG, "cdc ota frame dropped (unmounted) ota_drop=%lu", (unsigned long)s_cdc_ota_dropped);
+        }
+        return false;
+    }
+    /* 硬上限：任何调用者（含 CDC 回调上下文）最多等 VK_CDC_OTA_WAIT_MS */
+    uint32_t wait = timeout_ms;
+    if (wait > VK_CDC_OTA_WAIT_MS) {
+        wait = VK_CDC_OTA_WAIT_MS;
+    }
+    if (s_in_cdc_cb) {
+        wait = 0; /* usb 任务上下文：多等 1 ms 都可能让 UAC 麦克风断流 */
+    }
+    if (cdc_push(VK_CDC_CH_OTA, (const uint8_t *)data, len, wait)) {
+        return true;
+    }
+    s_cdc_stats.dropped++;
+    s_cdc_ota_dropped++;
+    if (cdc_log_allowed()) {
+        ESP_LOGW(TAG, "cdc ota frame dropped (%u B, queue full) ota_drop=%lu", (unsigned)len,
+                 (unsigned long)s_cdc_ota_dropped);
+    }
+    return false;
+}
+
+/* 文本侧：可丢。长文本按槽长拆成多条记录（文本按行重组，拆开无害）。 */
+static void cdc_enqueue_text(const uint8_t *p, size_t len)
+{
+    if (!tud_mounted()) {
+        s_cdc_stats.dropped++;
+        s_cdc_txt_dropped++;
+        return;
+    }
+    size_t off = 0;
+    uint8_t recs = 0;
+    while (off < len && recs < VK_CDC_TXT_MAX_RECORDS) {
+        const size_t n = (len - off > VK_CDC_TXT_SLOT_BYTES) ? VK_CDC_TXT_SLOT_BYTES : (len - off);
+        if (!cdc_push(VK_CDC_CH_TEXT, p + off, n, VK_CDC_TXT_WAIT_MS)) {
+            break; /* 队列满：剩下的丢掉（这一行可能不完整，web 按前缀解析不会误判） */
+        }
+        off += n;
+        recs++;
     }
     if (off < len) {
-        ESP_LOGW(TAG, "cdc write short %u/%u B", (unsigned)off, (unsigned)len);
+        s_cdc_stats.dropped++;
+        s_cdc_txt_dropped++;
+        if (cdc_log_allowed()) {
+            ESP_LOGW(TAG, "cdc text dropped (%u/%u B) txt_drop=%lu", (unsigned)off, (unsigned)len,
+                     (unsigned long)s_cdc_txt_dropped);
+        }
     }
-    if (lock) {
-        xSemaphoreGive(s_cdc_mu);
+}
+
+void vk_usb_cdc_write(const void *data, size_t len)
+{
+    if (data == NULL || len == 0) {
+        return;
+    }
+    const uint8_t *p = (const uint8_t *)data;
+    /* 兼容口：ota_relay 的 uart_send() 历史上直接用这个函数发二进制帧。
+     * 那里应该改调 vk_usb_cdc_send_frame()（A2 负责）；在它改完之前，命中
+     * 0xA5 0x5A 的写入继续走 OTA 通道（有界等待、不可静默丢），绝不进文本通道 ——
+     * 否则 ACK/STAT 就变回"可丢"，契约 §3 白改。 */
+    if (len >= 7u && p[0] == OTA_UART_SOF0 && p[1] == OTA_UART_SOF1) {
+        (void)vk_usb_cdc_send_frame(p, len, VK_CDC_OTA_WAIT_MS);
+        return;
+    }
+    cdc_enqueue_text(p, len);
+}
+
+void vk_usb_cdc_tx_stats(vk_cdc_tx_stats_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    *out = s_cdc_stats; /* 每个字段自身 32 位原子：snapshot 可能落后一拍，展示够用 */
+}
+
+/* ---- CDC 出站：TX 任务侧 ------------------------------------------------ */
+
+/* 一条记录写进 TinyUSB FIFO。返回已写字节数；< len 表示宿主这一拍没取走。 */
+static size_t cdc_write_blocking(const uint8_t *p, size_t len, uint32_t budget_ms)
+{
+    const int64_t deadline = esp_timer_get_time() + (int64_t)budget_ms * 1000;
+    size_t off = 0;
+    while (off < len) {
+        if (!tud_mounted()) {
+            break;
+        }
+        if (tud_cdc_write_available() > 0) {
+            const uint32_t n = tud_cdc_write(p + off, (uint32_t)(len - off));
+            if (n > 0) {
+                off += n;
+                tud_cdc_write_flush();
+                continue;
+            }
+        }
+        if (esp_timer_get_time() >= deadline) {
+            break;
+        }
+        tud_cdc_write_flush();
+        vTaskDelay(1); /* 宿主一拍没取走就等一个 tick，不忙等 */
+    }
+    return off;
+}
+
+static bool cdc_pop(vk_cdc_chan_t ch, uint8_t *out, size_t cap, size_t *len)
+{
+    bool ok = false;
+    if (s_cdc_tx_mu == NULL ||
+        xSemaphoreTake(s_cdc_tx_mu, portMAX_DELAY) != pdTRUE) {
+        return false;
+    }
+    if (ch == VK_CDC_CH_OTA && s_cdc_ota_count) {
+        const uint8_t i = s_cdc_ota_tail;
+        *len = s_cdc_ota_len[i];
+        if (*len <= cap) {
+            memcpy(out, s_cdc_ota_buf[i], *len); /* 出队即拷贝：写的时候槽可以被复用 */
+            ok = true;
+        }
+        s_cdc_ota_tail = (uint8_t)((i + 1u) % VK_CDC_OTA_SLOTS);
+        s_cdc_ota_count--;
+    } else if (ch == VK_CDC_CH_TEXT && s_cdc_txt_count) {
+        const uint8_t i = s_cdc_txt_tail;
+        *len = s_cdc_txt_len[i];
+        if (*len <= cap) {
+            memcpy(out, s_cdc_txt_buf[i], *len);
+            ok = true;
+        }
+        s_cdc_txt_tail = (uint8_t)((i + 1u) % VK_CDC_TXT_SLOTS);
+        s_cdc_txt_count--;
+    }
+    xSemaphoreGive(s_cdc_tx_mu);
+    return ok;
+}
+
+/* 断链/未 mounted 时把残留记录整批清掉并计数：宿主要么不在，要么重新枚举过了，
+ * 旧帧发出去只会混淆下一根线的解析。 */
+static void cdc_tx_drop_all(void)
+{
+    if (s_cdc_tx_mu == NULL ||
+        xSemaphoreTake(s_cdc_tx_mu, portMAX_DELAY) != pdTRUE) {
+        return;
+    }
+    const uint32_t n = (uint32_t)s_cdc_ota_count + (uint32_t)s_cdc_txt_count;
+    if (n) {
+        s_cdc_stats.dropped += n;
+        s_cdc_ota_dropped += s_cdc_ota_count;
+        s_cdc_txt_dropped += s_cdc_txt_count;
+        s_cdc_ota_head = s_cdc_ota_tail = s_cdc_ota_count = 0;
+        s_cdc_txt_head = s_cdc_txt_tail = s_cdc_txt_count = 0;
+    }
+    xSemaphoreGive(s_cdc_tx_mu);
+    if (n) {
+        ESP_LOGW(TAG, "cdc tx queue flushed (%lu records) — usb not mounted", (unsigned long)n);
+    }
+}
+
+static void cdc_tx_emit(const uint8_t *p, size_t len, bool is_ota)
+{
+    const size_t off = cdc_write_blocking(p, len, is_ota ? VK_CDC_OTA_WRITE_MS : VK_CDC_TXT_WRITE_MS);
+    if (off == len) {
+        s_cdc_stats.sent++;
+        return;
+    }
+    s_cdc_stats.short_writes++;
+    if (is_ota) {
+        /* 二进制帧没写完：宿主那边已经从帧头开始数了，剩下的字节只会让它把下一帧
+         * 当成这一帧的尾巴。清掉 FIFO 里的残片，让它按 CRC 失配退回"找帧头"，
+         * 下一个 SOF 就能重新同步（web 端 cdcFeed 的 text 状态就是干这个的）。
+         * 说明：队列这一侧永远不会把一帧拆成两条记录，所以"半帧"不是我们发出来
+         * 的，只可能是宿主自己停止取数造成的；这里只是尽快把它收场并计数。 */
+        tud_cdc_write_clear();
+    }
+    if (cdc_log_allowed()) {
+        ESP_LOGW(TAG, "cdc write short %u/%u B (%s) short=%lu", (unsigned)off, (unsigned)len,
+                 is_ota ? "ota" : "text", (unsigned long)s_cdc_stats.short_writes);
+    }
+}
+
+/* 唯一的 CDC 写入者。出队顺序：OTA 恒优先（每条文本之前都再看一眼 OTA），
+ * 所以二进制帧之间只会出现完整文本，二进制帧内部不会被插入任何字节。 */
+static void cdc_tx_drain(void)
+{
+    uint8_t rec[VK_CDC_OTA_SLOT_BYTES > VK_CDC_TXT_SLOT_BYTES ? VK_CDC_OTA_SLOT_BYTES : VK_CDC_TXT_SLOT_BYTES];
+    for (;;) {
+        size_t len = 0;
+        if (cdc_pop(VK_CDC_CH_OTA, rec, sizeof(rec), &len)) {
+            cdc_tx_emit(rec, len, true);
+            continue;
+        }
+        len = 0;
+        if (cdc_pop(VK_CDC_CH_TEXT, rec, sizeof(rec), &len)) {
+            cdc_tx_emit(rec, len, false);
+            continue;
+        }
+        return;
+    }
+}
+
+static void cdc_tx_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        if (!tud_mounted()) {
+            cdc_tx_drop_all();
+            /* 没 mounted 不轮询 USB：等下一个通知或兜底醒来（50 ms） */
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+            continue;
+        }
+        cdc_tx_drain();
+        /* 通知可能被合并（多条记录只给一次）：所以先排空再睡，不数信号量 */
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
     }
 }
 
@@ -1199,7 +1533,20 @@ bool tud_audio_get_req_itf_cb(uint8_t rhport, tusb_control_request_t const *p_re
 void vk_usb_init(void)
 {
     s_hid_mu = xSemaphoreCreateMutex();
-    s_cdc_mu = xSemaphoreCreateMutex();
+    /* CDC 出站队列：先建锁和 TX 任务，再起 tusb —— 否则上电头几百毫秒的日志
+     * 会因为 s_cdc_tx_mu 还没建好而全部计成 dropped（USB 也没 mounted，本来也发不出去）。 */
+    s_cdc_tx_mu = xSemaphoreCreateMutex();
+    /* 让开机第一条 dropped 告警不被节流窗口吞掉 */
+    s_cdc_log_ms = (uint32_t)(esp_timer_get_time() / 1000) - VK_CDC_LOG_MIN_GAP_MS;
+    if (s_cdc_tx_mu != NULL) {
+        /* 栈 3072：任务本身只做 memcpy + tud_cdc_write + 偶尔一条 ESP_LOGW。 */
+        if (xTaskCreatePinnedToCore(cdc_tx_task, "cdc_tx", 3072, NULL, 3, &s_cdc_tx_task, 0) != pdPASS) {
+            ESP_LOGE(TAG, "cdc_tx task create failed — cdc output will be dropped");
+            s_cdc_tx_task = NULL;
+        }
+    } else {
+        ESP_LOGE(TAG, "cdc tx mutex create failed");
+    }
     audio_ring_init();
     phy_init();
 

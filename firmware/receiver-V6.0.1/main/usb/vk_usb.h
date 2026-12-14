@@ -18,6 +18,8 @@ void vk_usb_cdc_printf(const char *fmt, ...);
 void vk_usb_cdc_write(const void *data, size_t len);
 uint32_t vk_usb_unix_time(void);
 void vk_usb_set_unix_time(uint32_t unix_time);
+/** 把 OTA 期间被推迟的 NVS 写（时间）落盘；会话进行中调用是安全的 no-op。 */
+void vk_usb_nvs_flush(void);
 /** Re-send last backlight duty to the paired handheld (no-op if unpaired). */
 void vk_usb_push_backlight(void);
 /** Re-send idle-blank flag to the paired handheld (no-op if unpaired). */

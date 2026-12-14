@@ -25,6 +25,42 @@
 
 static const char *TAG = "usb";
 
+/* ============================ NVS 写门禁 ============================
+ *
+ * OTA 期间一律不允许写 NVS。
+ *
+ * nvs_commit 会擦 flash 页，擦页时 cache 与中断被禁用；只要超过
+ * CONFIG_ESP_INT_WDT_TIMEOUT_MS(300 ms) 就是 INT_WDT panic + 重启 ——
+ * 表现正是"升级途中接收端自己重启"。
+ *
+ * 之前只挡住了 peer 保存（radio.c）和授时（本文件 T 命令）。可是
+ * web 在升级页面上照样能发 B / I / E / K 这些配置命令（旧标签页、状态轮询、
+ * 用户手滑都算），每一次都会擦一页。所以改成**统一脏位 + 延后落盘**：
+ *   · OTA 期间只置脏位，值本身已经保存在 RAM（s_bl_duty 等），功能立即生效；
+ *   · 会话结束由 app_task 周期性调 vk_usb_nvs_flush() 补写一次。
+ */
+#define VK_CFG_BL     0x01u
+#define VK_CFG_IDLE   0x02u
+#define VK_CFG_ECO    0x04u
+#define VK_CFG_KEYMAP 0x08u
+#define VK_CFG_TIME   0x10u
+static volatile uint8_t s_cfg_dirty;
+static volatile uint32_t s_cfg_time_pending;
+
+static void keymap_nvs_save(const vk_hid_map_t *map);
+
+/* 从 CDC 命令回调里"顺手发一包"时不能等名额：那是 USB 任务上下文 */
+static bool s_in_cdc_cb;
+static uint32_t radio_tx_wait(void)
+{
+    return s_in_cdc_cb ? 0u : 60u;
+}
+
+static bool nvs_write_allowed(void)
+{
+    return !ota_relay_active();
+}
+
 static usb_phy_handle_t s_phy;
 static SemaphoreHandle_t s_hid_mu;
 /* CDC TX 的互斥：文本日志（usb/app 任务）和 OTA 二进制帧（ota 任务）都会写，
@@ -64,6 +100,12 @@ static uint32_t s_stat_q_pkts, s_stat_q_samples, s_stat_q_drops, s_stat_q_uac_by
 
 static void bl_nvs_save(uint8_t duty)
 {
+    if (!nvs_write_allowed()) {
+        s_cfg_dirty |= VK_CFG_BL;
+        ESP_LOGW(TAG, "backlight nvs save deferred (OTA in progress)");
+        return;
+    }
+    s_cfg_dirty &= (uint8_t)~VK_CFG_BL;
     nvs_handle_t h;
     if (nvs_open("vk", NVS_READWRITE, &h) != ESP_OK) {
         return;
@@ -89,11 +131,18 @@ static void bl_nvs_load(void)
 static bool bl_send(uint8_t duty)
 {
     vk_backlight_t bl = {.duty = duty};
-    return rx_radio_send(VK_PKT_BACKLIGHT, &bl, sizeof(bl));
+    /* CTRL: 这类包是"用户可见的状态同步", 可以等名额, 但不该与 OTA 抢； */
+    return rx_radio_send_prio(VK_PKT_BACKLIGHT, &bl, sizeof(bl), RX_TX_PRIO_CTRL, radio_tx_wait());
 }
 
 static void idle_nvs_save(uint8_t enabled)
 {
+    if (!nvs_write_allowed()) {
+        s_cfg_dirty |= VK_CFG_IDLE;
+        ESP_LOGW(TAG, "idle nvs save deferred (OTA in progress)");
+        return;
+    }
+    s_cfg_dirty &= (uint8_t)~VK_CFG_IDLE;
     nvs_handle_t h;
     if (nvs_open("vk", NVS_READWRITE, &h) != ESP_OK) {
         return;
@@ -122,7 +171,7 @@ static bool idle_send(uint8_t enabled)
         .enabled = enabled ? 1u : 0u,
         .timeout_sec = 0, /* handheld default 20s */
     };
-    return rx_radio_send(VK_PKT_IDLE_BLANK, &cfg, sizeof(cfg));
+    return rx_radio_send_prio(VK_PKT_IDLE_BLANK, &cfg, sizeof(cfg), RX_TX_PRIO_CTRL, radio_tx_wait());
 }
 
 static void parse_idle_cmd(char *rest)
@@ -157,6 +206,12 @@ static void parse_idle_cmd(char *rest)
 
 static void eco_nvs_save(uint8_t enabled)
 {
+    if (!nvs_write_allowed()) {
+        s_cfg_dirty |= VK_CFG_ECO;
+        ESP_LOGW(TAG, "eco nvs save deferred (OTA in progress)");
+        return;
+    }
+    s_cfg_dirty &= (uint8_t)~VK_CFG_ECO;
     nvs_handle_t h;
     if (nvs_open("vk", NVS_READWRITE, &h) != ESP_OK) {
         return;
@@ -184,7 +239,7 @@ static bool eco_send(uint8_t enabled)
     vk_eco_t cfg = {
         .enabled = enabled ? 1u : 0u,
     };
-    return rx_radio_send(VK_PKT_ECO, &cfg, sizeof(cfg));
+    return rx_radio_send_prio(VK_PKT_ECO, &cfg, sizeof(cfg), RX_TX_PRIO_CTRL, radio_tx_wait());
 }
 
 static void parse_eco_cmd(char *rest)
@@ -219,7 +274,7 @@ static void parse_eco_cmd(char *rest)
 
 static bool osd_send(const vk_osd_t *osd)
 {
-    return rx_radio_send(VK_PKT_OSD, osd, sizeof(*osd));
+    return rx_radio_send_prio(VK_PKT_OSD, osd, sizeof(*osd), RX_TX_PRIO_CTRL, radio_tx_wait());
 }
 
 static void parse_osd_cmd(char *rest)
@@ -328,6 +383,38 @@ static bool time_nvs_load(uint32_t *out)
     return err == ESP_OK && vk_unix_is_valid(*out);
 }
 
+/*
+ * 把 OTA 期间被推迟的 NVS 写补上。
+ * 由 app_task 周期性调用（OTA 进行中调用是安全的 no-op）。
+ * 每一项都走各自带门禁的 save 函数，因此不会在这里绕开门禁。
+ */
+void vk_usb_nvs_flush(void)
+{
+    if (s_cfg_dirty == 0) {
+        return;
+    }
+    if (ota_relay_active()) {
+        return; /* 还在升级：继续推迟 */
+    }
+    if (s_cfg_dirty & VK_CFG_TIME) {
+        time_nvs_save(s_cfg_time_pending);
+        s_cfg_dirty &= (uint8_t)~VK_CFG_TIME;
+        ESP_LOGI(TAG, "deferred time save %lu", (unsigned long)s_cfg_time_pending);
+    }
+    if (s_cfg_dirty & VK_CFG_BL) {
+        bl_nvs_save(s_bl_duty);
+    }
+    if (s_cfg_dirty & VK_CFG_IDLE) {
+        idle_nvs_save(s_idle_blank);
+    }
+    if (s_cfg_dirty & VK_CFG_ECO) {
+        eco_nvs_save(s_eco_radio);
+    }
+    if (s_cfg_dirty & VK_CFG_KEYMAP) {
+        keymap_nvs_save(vk_hid_map_get());
+    }
+}
+
 void vk_usb_set_unix_time(uint32_t unix_time)
 {
     if (!vk_unix_is_valid(unix_time)) {
@@ -337,6 +424,22 @@ void vk_usb_set_unix_time(uint32_t unix_time)
     s_time_from_host = true;
     struct timeval tv = {.tv_sec = (time_t)unix_time, .tv_usec = 0};
     settimeofday(&tv, NULL);
+    /*
+     * OTA 期间不写 NVS。
+     *
+     * nvs_commit 会擦 flash 页，擦页时 cache 与中断被禁用；一旦超过
+     * CONFIG_ESP_INT_WDT_TIMEOUT_MS(300 ms) 就是 INT_WDT panic + 重启。
+     * web 在升级流程里每次连接都会推一次 T，正好落在 OTA 的时间窗里，
+     * 这是"升级中接收端重启"最容易被忽略的一条路径。
+     * 落盘只是为了让掉电后时间不丢，推迟到会话结束完全无损。
+     */
+    if (!nvs_write_allowed()) {
+        s_cfg_time_pending = unix_time;
+        s_cfg_dirty |= VK_CFG_TIME;
+        ESP_LOGW(TAG, "time nvs save deferred (OTA in progress)");
+        return;
+    }
+    s_cfg_dirty &= (uint8_t)~VK_CFG_TIME;
     time_nvs_save(unix_time);
 }
 
@@ -425,7 +528,8 @@ void vk_usb_push_time(void)
         .flags = s_hh_flags,
         .unix_time = now,
     };
-    if (rx_radio_send(VK_PKT_HEARTBEAT, &hb, sizeof(hb))) {
+    /* 授时是链路恢复的关键（手持端没时钟会一直显示等待），给 CTRL 优先级 */
+    if (rx_radio_send_prio(VK_PKT_HEARTBEAT, &hb, sizeof(hb), RX_TX_PRIO_CTRL, radio_tx_wait())) {
         ESP_LOGI(TAG, "push time %lu → handheld", (unsigned long)now);
     }
 }
@@ -581,6 +685,12 @@ void vk_usb_send_report(const vk_hid_report_t *r)
 
 static void keymap_nvs_save(const vk_hid_map_t *map)
 {
+    if (!nvs_write_allowed()) {
+        s_cfg_dirty |= VK_CFG_KEYMAP;
+        ESP_LOGW(TAG, "keymap nvs save deferred (OTA in progress)");
+        return;
+    }
+    s_cfg_dirty &= (uint8_t)~VK_CFG_KEYMAP;
     uint8_t blob[6] = {
         map->voice.modifiers, map->voice.keycode,
         map->yes.modifiers, map->yes.keycode,
@@ -825,7 +935,11 @@ void tud_cdc_rx_cb(uint8_t itf)
         if (c == '\r' || c == '\n') {
             if (len) {
                 line[len] = 0;
+                /* 这里的命令处理可能"顺手发一包"（B/I/E/O/T）——
+                 * 这是 USB 任务上下文，绝不能等无线名额，见 radio_tx_wait() */
+                s_in_cdc_cb = true;
                 parse_cdc_line(line);
+                s_in_cdc_cb = false;
                 len = 0;
             }
         } else if (len + 1 < sizeof(line)) {

@@ -160,6 +160,20 @@ typedef struct __attribute__((packed)) {
     uint16_t block_size; /* 每块字节数, 必须 <= VK_OTA_BLOCK_MAX */
     uint16_t blocks;     /* 总块数 = ceil(total_size / block_size) */
     char     ver_str[VK_OTA_VER_LEN]; /* 人类可读版本, 可为空 */
+    /*
+     * 会话代数 (generation)。
+     *
+     * 为什么必须带: 接收端会先 ack_drain() 再发块, 但**迟到的旧 ACK** 只要落在
+     * "本块发送 → 本块等待" 的窗口里, 就会被当成新会话的确认 —— 块号在不同会话里
+     * 是从 0 重新开始的, 光靠 block 号根本区分不了。结果是"块还没写就被判成功",
+     * 直到最后 CRC32 才发现, 整次升级报废 (第二次及后续升级最容易撞上, 因为第一次
+     * 的重传/迟到包还留在空中)。
+     *
+     * 兼容性: 这是**追加字段**。旧固件 (32 B 结构) 收到 34 B 载荷时只取前 32 B,
+     * 多余 2 B 忽略; 新固件读到短载荷则 gen=0, 退化成"不做代数校验"的旧行为。
+     * 因此不需要改 VK_PROTO_VER —— 混版本仍能配对/升级, 只是少了这层保护。
+     */
+    uint16_t gen;        /* 0 = 旧固件/未提供 */
 } vk_ota_begin_t;
 
 typedef struct __attribute__((packed)) {
@@ -182,6 +196,11 @@ typedef struct __attribute__((packed)) {
     uint16_t block;
     uint8_t  status;   /* vk_ota_ack_t */
     uint8_t  progress; /* 0..100 */
+    /*
+     * 本 ACK 属于哪一代会话 (echo 自 vk_ota_begin_t.gen)。
+     * 追加字段: 旧固件只发前 4 B, 接收端按 len 判断, 缺失时按"不校验代数"处理。
+     */
+    uint16_t gen;
 } vk_ota_ack_t_pkt;
 
 typedef struct __attribute__((packed)) {
@@ -191,6 +210,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  progress;
     uint8_t  blocks_ok;
     uint8_t  _pad;
+    uint16_t gen; /* 手持端当前会话代数, 供接收端判断"这只 handle 是哪一轮的" */
 } vk_ota_info_t;
 
 /* CRC32 (标准 IEEE 802.3 多项式), 用于整包校验 */

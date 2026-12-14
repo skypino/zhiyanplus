@@ -127,14 +127,17 @@ static void send_pair_ack(const uint8_t mac[6])
      * = 发着发着就重启。这就是"接收端在发送过程中重启"的真因。
      */
     if (!rx_radio_is_peer(mac) || rx_radio_peer_needs_save()) {
-        /* peer_needs_save: 上次 NVS 写失败, 这里补一次 (仍然只写一次) */
+        /* peer_needs_save: 上次 NVS 写失败/被 OTA 推迟, 这里补一次 (仍然只写一次)。
+         * OTA 期间 rx_radio_set_peer 内部只会置脏位, 不会真的擦 flash ——
+         * 会话结束后由 app_task 调 rx_radio_flush_peer() 落地。 */
         rx_radio_set_peer(mac);
     }
     vk_pair_ack_t ack = {0};
     esp_wifi_get_mac(WIFI_IF_STA, ack.mac);
     ack.ver = VK_PROTO_VER;
     ack.unix_time = vk_usb_unix_time();
-    rx_radio_send(VK_PKT_PAIR_ACK, &ack, sizeof(ack));
+    /* CTRL 优先级: 配对应答是链路恢复的必要条件, 可以等名额, 但不该抢 OTA 的。 */
+    (void)rx_radio_send_prio(VK_PKT_PAIR_ACK, &ack, sizeof(ack), RX_TX_PRIO_CTRL, 60u);
     vk_usb_push_backlight();
     vk_usb_push_idle();
     vk_usb_push_eco();
@@ -332,15 +335,32 @@ static void app_task(void *arg)
 
         status_led_tick(t, hh_linked, s_voice_held);
 
-        if (rx_radio_has_peer() && (t - last_hb) > VK_HB_MS) {
+        /*
+         * 接收端心跳：OTA 期间必须让路。
+         *
+         * 这条心跳只是给手持端维持"接收端还在"的判据，丢一两次没有后果；
+         * 而 OTA 的每一包丢了都是 18 包整块重传。所以:
+         *   · 优先级 BEAT（名额紧张时发送函数直接放弃本次）；
+         *   · OTA 期间把周期放宽到 1 s（手持端 OTA 期链路超时已放宽到 10 s，
+         *     1 s 的心跳完全够用，省下的空口全给 OTA 数据）。
+         */
+        const bool ota_run = ota_relay_active();
+        const uint32_t hb_period = ota_run ? (VK_HB_MS * 5u / 2u) : VK_HB_MS;
+        if (rx_radio_has_peer() && (t - last_hb) > hb_period) {
             last_hb = t;
-            vk_heartbeat_t hb = {
-                .battery = 0,
-                .flags = 0,
-                .unix_time = vk_usb_unix_time(),
-            };
-            rx_radio_send(VK_PKT_HEARTBEAT, &hb, sizeof(hb));
+            if (!rx_radio_tx_congested()) {
+                vk_heartbeat_t hb = {
+                    .battery = 0,
+                    .flags = 0,
+                    .unix_time = vk_usb_unix_time(),
+                };
+                (void)rx_radio_send_prio(VK_PKT_HEARTBEAT, &hb, sizeof(hb), RX_TX_PRIO_BEAT, 0);
+            }
         }
+        /* 被 OTA 推迟的 NVS 写：与无线拥塞无关，一律尝试一次
+         * （内部各自带门禁、节流与次数上限，不会变成高频 flash 写） */
+        (void)rx_radio_flush_peer();
+        vk_usb_nvs_flush();
     }
 }
 

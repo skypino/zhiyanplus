@@ -20,6 +20,10 @@
  * 所以：回调只做 memcpy（微秒级），攒满一块就把槽交给任务；
  *       任务做完 CRC16 → esp_ota_write → 回 ACK 之后才处理下一块。
  *
+ * ACK 本身也不能在回调里"直接发"：radio_send() 会等发送完成信号量，
+ * 而那个信号量只能由同样跑在 WiFi 任务里的发送完成回调给出 —— 自己等自己。
+ * 因此块 ACK / INFO 走 radio_send_async()（见 radio.c 的 tx_task）。
+ *
  * 双槽缓冲: 标签在任务写 flash 时, 回调仍可往另一个槽填下一块。
  *           若任务没跟上而两个槽都占着, 回调回 BUSY, 接收端会稍后重发。
  * ============================================================================
@@ -36,6 +40,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include <stddef.h>
 #include <string.h>
 
 static const char *TAG = "ota";
@@ -100,6 +105,13 @@ static volatile int s_ready_slot = -1; /* -1 = 无待处理块 */
 static volatile bool s_begin_pending;
 static volatile bool s_abort_pending;
 static volatile vk_ota_begin_t s_begin_req;
+/* 会话代数: 由 OTA_BEGIN 带下来, 之后每个 ACK 都回带。
+ * 接收端据此丢弃"上一代会话的迟到 ACK"——块号每轮从 0 开始, 只比块号根本挡不住。*/
+static volatile uint16_t s_gen;
+/* "先 abort 再 begin": 新一代 BEGIN 到来时, 旧 handle 必须先由 ota_wr 任务释放,
+ * 所以把这次 BEGIN 暂存在这里, abort 完成后立刻接着做。 */
+static volatile bool s_rebegin_valid;
+static vk_ota_begin_t s_rebegin;
 static SemaphoreHandle_t s_sem;
 static StaticSemaphore_t s_sem_buf;
 
@@ -119,9 +131,18 @@ static void send_ack(uint16_t block, uint8_t status)
         .block = block,
         .status = status,
         .progress = ota_client_progress(),
+        .gen = s_gen,
     };
-    /* ACK 不重试: 丢了接收端会超时重发整块, 代价比逐包重试低得多 */
-    radio_send(VK_PKT_OTA_ACK, &ack, sizeof(ack));
+    /*
+     * ACK 走**异步通道**, 不能直接 radio_send:
+     *   本函数的绝大多数调用点都在 ESP-NOW 接收回调里 (WiFi 任务上下文),
+     *   而 radio_send 会 xSemaphoreTake(s_tx_sem, 30ms) 等上一包的发送完成回调 ——
+     *   那个回调同样跑在 WiFi 任务里, 正被我们自己挡着, 于是必然等满 30 ms 再失败,
+     *   ACK 直接丢掉 → 接收端超时 → 整块 18 包重传。
+     * 异步通道里只做一次 memcpy + 队列投递（微秒级），真正发送交给 radio_tx 任务。
+     * ACK 仍然不重试: 丢了接收端会重发整块, 代价比逐包重试低。
+     */
+    (void)radio_send_async(VK_PKT_OTA_ACK, &ack, sizeof(ack));
 }
 
 uint8_t ota_client_progress(void)
@@ -179,6 +200,7 @@ static void ota_reset_state(void)
     s_end_requested = false;
     s_begin_pending = false;
     s_abort_pending = false;
+    s_rebegin_valid = false;
     /*
      * 必须一起清掉宽限窗口。
      * 不清的话, 升级中止后 ota_client_blocks_sleep() 还会继续返回 true 两分钟 ——
@@ -199,6 +221,21 @@ static void process_slot(int slot)
 
     if (len == 0) {
         send_ack(blk, VK_OTA_ACK_RETRY);
+        return;
+    }
+
+    /*
+     * 已经写过的块：只补 ACK，绝不再写一次。
+     *
+     * 场景: 接收端超时重发了同一块（同一个 block 号），而这一块其实已经写进 flash 了,
+     * 只是 ACK 丢了。此时槽里装的还是同一块数据, 再 esp_ota_write 一次就会把
+     * 4 KB 重复追加到镜像里 → 整个镜像错位 → 只有最后 CRC32 才能发现,
+     * 整次升级白传 (1.6 MB 白跑几分钟)。
+     * esp_ota_write 是**顺序追加**语义, 重复写不会覆盖, 只会移位。
+     */
+    if (blk < s_cur_block) {
+        ESP_LOGW(TAG, "blk %u already written — reply OK without writing again", blk);
+        send_ack(blk, VK_OTA_ACK_OK);
         return;
     }
 
@@ -373,8 +410,20 @@ static void ota_task(void *arg)
         if (s_abort_pending) {
             s_abort_pending = false;
             s_begin_pending = false; /* 擦除请求也一并作废 */
+            /* 先取出暂存的新一代 BEGIN —— ota_reset_state() 会把它清掉 */
+            const bool rebegin = s_rebegin_valid;
+            vk_ota_begin_t pending;
+            if (rebegin) {
+                pending = s_rebegin;
+            }
             ota_reset_state();
             ESP_LOGW(TAG, "aborted by peer");
+            /* 上一代 handle 已释放 → 立刻接着做新一代的 BEGIN（先 abort 后 begin） */
+            if (rebegin) {
+                s_begin_req = pending;
+                s_begin_pending = true;
+                ESP_LOGW(TAG, "continue with pending BEGIN (gen %u)", (unsigned)pending.gen);
+            }
         }
 
         if (s_begin_pending) {
@@ -427,6 +476,18 @@ static bool ota_begin(const vk_ota_begin_t *b)
 {
     /* 不在这里 reset: 调用方 (ota_task) 已经在进入前确认过状态,
      * 而且 reset 会清 s_active —— 那会让"擦除期间保持活跃"的防护失效。 */
+    /*
+     * 会话代数必须在这里落地，这是**唯一**能覆盖全部入口的位置。
+     *
+     * 回调里虽然也写了一次 s_gen（为了 BUSY/幂等回复能用新代数），
+     * 但"先 abort 再 begin"那条支路是：回调只把 BEGIN 存进 s_rebegin 并置
+     * s_abort_pending，ota_wr 任务先 abort 再走本函数 —— 回调那段赋值早就被
+     * ota_reset_state() 之后的流程绕过了。漏了这一句的后果是：
+     *   ACK 继续带上一代的 gen → 接收端 ota_relay.c 的 wait_ota_ack 判 stale
+     *   丢弃 → BEGIN 5 s × 3 全超时 → 整次升级 FAIL，而且不会自愈
+     *   （直到手持端自己重启才重新归零）。
+     */
+    s_gen = b->gen;
     if (b->block_size == 0 || b->block_size > VK_OTA_BLOCK_MAX) {
         ESP_LOGE(TAG, "bad block_size %u", b->block_size);
         return false;
@@ -590,10 +651,38 @@ bool ota_client_on_packet(uint8_t type, const uint8_t *payload, uint8_t len)
 
     switch (type) {
     case VK_PKT_OTA_BEGIN: {
-        if (payload == NULL || len < sizeof(vk_ota_begin_t)) {
+        /*
+         * 兼容旧固件: 旧结构的 32 B BEGIN（无 gen）也必须能收。
+         * 判 sizeof(新结构)=34 会把旧固件直接判成非法 → 永远不回 ACK，
+         * 这正好毁掉"混版本仍可升级"的兼容承诺（见 vk_protocol.h 的 gen 说明）。
+         * gen 缺失时按 0 处理 = 不做代数校验。
+         */
+        const size_t k_begin_v1_size = offsetof(vk_ota_begin_t, gen);
+        if (payload == NULL || len < k_begin_v1_size) {
             return true;
         }
-        const vk_ota_begin_t *b = (const vk_ota_begin_t *)payload;
+        vk_ota_begin_t b_storage;
+        memset(&b_storage, 0, sizeof(b_storage));
+        memcpy(&b_storage, payload, len < sizeof(b_storage) ? (size_t)len : sizeof(b_storage));
+        const vk_ota_begin_t *b = &b_storage;
+
+        /*
+         * 会话代数变了 = 接收端开了一代新会话。
+         * 手上如果还抱着上一代的 handle (典型: 上一轮 END/ABORT 丢包),
+         * 必须先 abort 再重新 begin —— 否则新会话只能一路 BUSY 到超时。
+         * esp_ota_abort 会碰 flash, 只能在 ota_wr 任务里做, 所以这里只排队。
+         */
+        if (s_state != OTA_IDLE && b->gen != 0 && s_gen != 0 && b->gen != s_gen) {
+            ESP_LOGW(TAG, "new session gen %u (was %u) — abort old handle first",
+                     (unsigned)b->gen, (unsigned)s_gen);
+            s_rebegin = *b;
+            s_rebegin_valid = true;
+            s_abort_pending = true;
+            if (s_sem != NULL) {
+                xSemaphoreGive(s_sem);
+            }
+            return true;
+        }
 
         /*
          * 幂等: 接收端没等到 ACK 会重发 BEGIN (最多 3 次)。
@@ -602,7 +691,8 @@ bool ota_client_on_packet(uint8_t type, const uint8_t *payload, uint8_t len)
          */
         if (s_state != OTA_IDLE) {
             if (b->total_size == s_begin.total_size && b->crc32 == s_begin.crc32 &&
-                b->block_size == s_begin.block_size && b->version == s_begin.version) {
+                b->block_size == s_begin.block_size && b->version == s_begin.version &&
+                (b->gen == 0 || s_gen == 0 || b->gen == s_gen)) {
                 /*
                  * 幂等重发: 参数完全相同就再回一次 OK。
                  *
@@ -632,6 +722,7 @@ bool ota_client_on_packet(uint8_t type, const uint8_t *payload, uint8_t len)
         s_active = true;
         s_state = OTA_RECEIVING;
         s_begin = *b;
+        s_gen = b->gen;
         s_total = b->total_size;
         s_received = 0;
         s_cur_block = 0;
@@ -694,8 +785,10 @@ bool ota_client_on_packet(uint8_t type, const uint8_t *payload, uint8_t len)
             .state = (uint8_t)s_state,
             .progress = ota_client_progress(),
             .blocks_ok = (uint8_t)(s_cur_block & 0xFF),
+            .gen = s_gen,
         };
-        radio_send(VK_PKT_OTA_INFO, &info, sizeof(info));
+        /* 同样在接收回调里，走异步通道 */
+        (void)radio_send_async(VK_PKT_OTA_INFO, &info, sizeof(info));
         return true;
     }
 

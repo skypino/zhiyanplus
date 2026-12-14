@@ -1345,6 +1345,18 @@ const OTA_T_STAT = 0x82;
 const OTA_START_TIMEOUT = 25000;
 const OTA_ACK_TIMEOUT = 8000;
 const OTA_FINISH_TIMEOUT = 30000;
+/*
+ * 三端最坏等待必须满足：web > 接收端 > 手持端。接收端侧（ota_relay.c）实际预算：
+ *   BEGIN : 3 × 5000 + 50 × 100                      = 20.0 s   < 25 s START
+ *   块    : 接收端有 OTA_BLOCK_BUDGET_MS = 6.0 s 的**时间闸门**（含 18 包发送、
+ *           重传与 BUSY 等待），到点先给结论      → 6.0 s < 8 s ACK
+ *           注意：不能按 "3 × 1500 + 15 × 100" 推算 —— 那个式子漏了发送时间，
+ *           单包最坏 370 ms × 18 包 × 3 轮 ≈ 20 s，会倒挂。
+ *   FINISH: 8000 + 2000(INFO) + 6000                 = 16.0 s   < 30 s FINISH
+ * 手持端侧：esp_ota_begin(擦首扇区) < 5 s；写一块 20~40 ms；esp_ota_end + CRC32 回读
+ *           1.7 MB ≈ 1~2 s < 8 s END 预算。
+ * 任何一端改动这些常量都必须重算这张表，否则就是"接收端还在重试、web 已经 ABORT"。
+ */
 /* 等待结果里的两个本地哨兵：其余数字都是接收端给的 status（0=OK, 1=重试） */
 const OTA_WAIT_TIMEOUT = -1;
 const OTA_WAIT_ABORTED = -2;
@@ -1415,6 +1427,10 @@ const ota = {
   startedAt: 0,
   /** key = `seq:N` → { resolve, timer }；ACK 只解同一个号的等待者，绝不跨号认领。 */
   waiters: new Map(),
+  /** 所有串口帧的写串行链（见 otaWriteFrame）。 */
+  writeChain: Promise.resolve(),
+  /** 同一 seq 出现第二个等待者的次数（诊断用，正常应为 0）。 */
+  dupWaiters: 0,
   stat: null, /* 最近一帧 STAT：{ sent, acked, state } */
   rxBadFrames: 0,
 };
@@ -1430,9 +1446,21 @@ function otaAckKey(seq) {
 }
 
 /** 等某个 ACK。resolve 值：0/1/其它 status，或 OTA_WAIT_TIMEOUT / OTA_WAIT_ABORTED。
- *  定时器在 resolve 时清掉，避免上传结束后还留一堆待触发的 timeout。 */
+ *  定时器在 resolve 时清掉，避免上传结束后还留一堆待触发的 timeout。
+ *
+ *  同一个 seq 不允许有第二个未完成的等待者：
+ *  旧实现直接 set() 覆盖，前一个 Promise 就永远悬着（它的 timeout 到时只会
+ *  delete 掉**新**等待者的 key，两个都拿不到结果）。重发同一块时必然踩到这条，
+ *  表现是"界面卡在等 ACK，设备其实早就回过了"。这里先结掉旧的再挂新的。 */
 function otaWaitAck(seq, ms) {
   const key = otaAckKey(seq);
+  const prev = ota.waiters.get(key);
+  if (prev) {
+    clearTimeout(prev.timer);
+    ota.waiters.delete(key);
+    ota.dupWaiters = (ota.dupWaiters || 0) + 1;
+    prev.resolve(OTA_WAIT_ABORTED);
+  }
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       ota.waiters.delete(key);
@@ -1450,9 +1478,21 @@ function otaReleaseWaiters(value) {
   ota.waiters.clear();
 }
 
-async function otaWriteFrame(type, payload) {
-  if (!writer) throw new Error("串口已断开");
-  await writer.write(buildOtaFrame(type, payload));
+/**
+ * 写一帧到串口。
+ *
+ * 所有帧都串到同一条 Promise 链上：取消（ABORT）和收尾（FINISH）可能在同一时刻
+ * 被触发（用户点取消的那一瞬间主循环刚好发 FINISH），两条 write 并发会让接收端
+ * 收到交错的字节流 —— 组帧状态机只能判 CRC 错，双方各自等超时。
+ * 串行化之后，谁先谁后是确定的：要么 ABORT 在 FINISH 之后（接收端已经 DONE，
+ * ABORT 被幂等忽略），要么 FINISH 根本没发出去。
+ */
+function otaWriteFrame(type, payload) {
+  if (!writer) return Promise.reject(new Error("串口已断开"));
+  const frame = buildOtaFrame(type, payload);
+  const next = ota.writeChain.then(() => writer.write(frame));
+  ota.writeChain = next.catch(() => {});
+  return next;
 }
 
 /** ABORT 幂等：取消时先发一次，catch 里兜底再调用一次也不会重复发。 */

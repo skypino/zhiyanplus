@@ -67,10 +67,51 @@ ota_1,    app,  ota_1,   0x320000, 0x300000,
 VK_PKT_OTA_BEGIN = 11,  // rx→hh: total_size / crc32 / version / block_size / blocks
 VK_PKT_OTA_DATA  = 12,  // rx→hh: block / index / len / last / data[234]
 VK_PKT_OTA_END   = 13,  // rx→hh: 请求校验并切换分区
-VK_PKT_OTA_ACK   = 14,  // hh→rx: block / status(OK|RETRY|FAIL|BUSY) / progress
-VK_PKT_OTA_INFO  = 15,  // hh→rx: 状态查询响应
+VK_PKT_OTA_ACK   = 14,  // hh→rx: block / status(OK|RETRY|FAIL|BUSY) / progress / gen
+VK_PKT_OTA_INFO  = 15,  // hh→rx: 状态查询响应 (+gen)
 VK_PKT_OTA_ABORT = 16,  // 双向: 中止
 ```
+
+`OTA_BEGIN` 末尾追加 `uint16 gen`（见下节）。`vk_ota_begin_t` 因此从 32 B 变成 34 B。
+
+### 会话代数 `gen`（第二次及后续升级的关键）
+
+`OTA_BEGIN` 带一个 `uint16 gen`，手持端把它原样回带在每条 `OTA_ACK` 里。
+接收端只认 `gen` 与自己当前会话一致的 ACK，其余一律丢弃并计数。
+
+为什么必须要有：
+
+* 块号在每一代会话里都从 0 重新开始，**只看 block 号无法区分不同会话**；
+* 接收端虽然有 `ack_drain()`，但"上一代的重传 ACK 在发送窗口内到达"在时间上
+  无法彻底排除 —— 一旦命中，这一块还没写就被判成功，直到最后 CRC32 才发现，
+  整次升级作废；
+* 第二次升级天然更容易撞上：第一次会话的迟到包仍在空中，或还在手持端的补 ACK 路径里。
+
+兼容性：`gen` 是**追加字段**。旧固件（32 B 结构）收到 34 B 载荷时只用前 32 B；
+新接收端收到 4 B 旧式 ACK 时按 `gen = 0` 处理（退化为不校验代数）。
+混版本仍可配对升级，只少了这层保护，因此不需要改 `VK_PROTO_VER`。
+
+### 接收端统一发送调度（`radio.c: rx_radio_send_prio()`）
+
+| 优先级 | 用途 | 名额紧张时 |
+|---|---|---|
+| `RX_TX_PRIO_OTA` | OTA 数据 / BEGIN / END / ABORT | 等 ≤120 ms |
+| `RX_TX_PRIO_CTRL` | 配对应答 / 授时 / 背光等 | 等 ≤60 ms |
+| `RX_TX_PRIO_BEAT` | 心跳 | **直接放弃本次** |
+
+* 在途包上限 4 个，名额由 `esp_now_register_send_cb()` 的完成回调归还；
+* 回调丢失按 300 ms 兜底回收（计入 `tx cb lost`），不会永久卡死；
+* `ESP_ERR_ESPNOW_NO_MEM` 只做 1→2 ms 有限退避、最多 3 次尝试，然后明确失败，
+  绝不在驱动队列上快速空转；
+* 组帧缓冲改为模块内 static + 互斥量，调用方不再各自在栈上开 250 B。
+
+### 手持端 ACK 必须异步发
+
+手持端的 ESP-NOW 接收回调与发送完成回调跑在**同一个 WiFi 任务**里，
+在回调里 `xSemaphoreTake(s_tx_sem, 30 ms)` 等发送完成 = 自己等自己，
+必然满 30 ms 超时 → ACK 丢失 → 接收端整块重传（18 包）。
+所以块 ACK / INFO 回复走 `radio_send_async()`：回调里只 memcpy + 入队，
+真正的发送在 `radio_tx` 任务里做。
 
 `vk_ota_data_t` = `2+2+1+1+2+234 = 242` 字节，**正好用满 ESP-NOW 载荷**，不要再加字段。
 
@@ -214,7 +255,11 @@ Web                      接收端                      手持端
 
 | 场景 | 处理 |
 |---|---|
-| 某块 3 次重传失败 | 中止；手持端 `esp_ota_abort()`，旧固件继续跑 |
+| 某块 3 次重传失败 | 接收端回 web `FAIL(seq)` 但**不掐会话**；web 重发该块，仍失败才由 web 发 ABORT |
+| 手持端还抱着旧 handle（连回 BUSY） | 接收端补发一次 `OTA_ABORT` 再重试 BEGIN，只补一次 |
+| 会话中又来 START | 先 `OTA_ABORT` 收干净上一代，再开新一代（gen+1） |
+| DONE 之后重复 FINISH | 幂等回 OK（不再重发 `OTA_END`） |
+| OTA 期间 NVS 写（peer / 授时） | 推迟到会话结束，由 app 任务落盘（擦页禁中断 → INT_WDT 风险） |
 | 块内单比特翻转 | 块 CRC16 不匹配 → 回 RETRY → 整块重传。已模拟验证 4 个位置均被检出，**不会写入 flash** |
 | USB 拔掉 | 接收端 5 s 无串口数据 → 中止转发，通知手持端 ABORT |
 | 手持端断电/重启 | 未 `esp_ota_end()` 的分区不算数，下次启动仍是旧固件 |

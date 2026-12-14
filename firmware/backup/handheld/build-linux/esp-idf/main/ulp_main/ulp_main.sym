@@ -1,0 +1,38 @@
+
+Symbol table '.symtab' contains 35 entries:
+   Num:    Value  Size Type    Bind   Vis      Ndx Name
+     0: 00000000     0 NOTYPE  LOCAL  DEFAULT  UND 
+     1: 00000000     0 SECTION LOCAL  DEFAULT    1 .text
+     2: 00000174     0 SECTION LOCAL  DEFAULT    2 .bss
+     3: 00000000     0 SECTION LOCAL  DEFAULT    3 .comment
+     4: 00000000     0 SECTION LOCAL  DEFAULT    4 .riscv.attributes
+     5: 00000000     0 FILE    LOCAL  DEFAULT  ABS ulp_riscv_vectors.S.obj
+     6: 00000011     0 NOTYPE  LOCAL  DEFAULT  ABS SAVE_REGS
+     7: 00000044     0 NOTYPE  LOCAL  DEFAULT  ABS CONTEXT_SIZE
+     8: 00000000     0 NOTYPE  LOCAL  DEFAULT    1 $xrv32i2p1_m2p0_c2p0_zmmul1p0_zca1p0
+     9: 00000000     0 FILE    LOCAL  DEFAULT  ABS start.S.obj
+    10: 00000004     0 NOTYPE  LOCAL  DEFAULT    1 $xrv32i2p1_m2p0_c2p0_zmmul1p0_zca1p0
+    11: 00000012     0 NOTYPE  LOCAL  DEFAULT    1 loop
+    12: 00000000     0 FILE    LOCAL  DEFAULT  ABS main.c
+    13: 00000014     0 NOTYPE  LOCAL  DEFAULT    1 $xrv32i2p1_m2p0_c2p0_zicsr2p0_zifencei2p0_zmmul1p0_zca1p0
+    14: 00000000     0 FILE    LOCAL  DEFAULT  ABS ulp_riscv_adc.c
+    15: 00000088     0 NOTYPE  LOCAL  DEFAULT    1 $xrv32i2p1_m2p0_c2p0_zicsr2p0_zifencei2p0_zmmul1p0_zca1p0
+    16: 00000000     0 FILE    LOCAL  DEFAULT  ABS ulp_riscv_utils.c
+    17: 00000130     0 NOTYPE  LOCAL  DEFAULT    1 $xrv32i2p1_m2p0_c2p0_zicsr2p0_zifencei2p0_zmmul1p0_zca1p0
+    18: 00000144     0 NOTYPE  LOCAL  DEFAULT    1 $xrv32i2p1_m2p0_c2p0_zicsr2p0_zifencei2p0_zmmul1p0_zca1p0
+    19: 00000150     0 NOTYPE  LOCAL  DEFAULT    1 $xrv32i2p1_m2p0_c2p0_zicsr2p0_zifencei2p0_zmmul1p0_zca1p0
+    20: 00000180     4 OBJECT  GLOBAL DEFAULT    2 battery_mv
+    21: 00000174     4 OBJECT  GLOBAL DEFAULT    2 last_status
+    22: 0000c800     0 NOTYPE  GLOBAL DEFAULT  ABS SENS
+    23: 00000144    12 FUNC    GLOBAL DEFAULT    1 ulp_riscv_wakeup_main_processor
+    24: 00000178     4 OBJECT  GLOBAL DEFAULT    2 low_batt
+    25: 0000017c     4 OBJECT  GLOBAL DEFAULT    2 sample_count
+    26: 00000150    36 FUNC    GLOBAL DEFAULT    1 ulp_riscv_halt
+    27: 00000000     0 NOTYPE  GLOBAL DEFAULT    1 reset_vector
+    28: 00000800     0 NOTYPE  GLOBAL DEFAULT    2 __stack_top
+    29: 00000004    16 FUNC    GLOBAL DEFAULT    1 __start
+    30: 00000014   116 FUNC    GLOBAL DEFAULT    1 main
+    31: 00008000     0 NOTYPE  GLOBAL DEFAULT  ABS RTCCNTL
+    32: 00000088   168 FUNC    GLOBAL DEFAULT    1 ulp_riscv_adc_read_channel
+    33: 00000184     4 OBJECT  GLOBAL DEFAULT    2 battery_raw
+    34: 00000130    20 FUNC    GLOBAL DEFAULT    1 ulp_riscv_rescue_from_monitor

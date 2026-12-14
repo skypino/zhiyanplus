@@ -11,7 +11,9 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include <string.h>
 
@@ -32,6 +34,18 @@ static volatile uint32_t s_tx_busy_ms; /* 进入 busy 的时刻, 用于超时自
 
 static bool s_modem_sleep;
 static bool s_boosted;
+
+/* 异步发送通道（实现见文件末尾 radio_send_async 一段）*/
+#define VK_ASYNC_Q_LEN 4
+typedef struct {
+    uint8_t type;
+    uint8_t len;
+    uint8_t data[VK_ESPNOW_MAX];
+} tx_item_t;
+
+static QueueHandle_t s_async_q;
+static uint32_t s_async_drop;
+static void tx_task(void *arg);
 
 /* ESP-NOW connectionless PS (no AP). Needs CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE. */
 #define ECO_WAKE_INTERVAL_MS 400
@@ -173,6 +187,17 @@ void radio_init(radio_rx_cb_t cb, void *ctx)
     s_ctx = ctx;
     s_tx_sem = xSemaphoreCreateBinary();
     xSemaphoreGive(s_tx_sem);
+    /* 异步通道必须在 esp_now_init 之前建好: 回调随时可能进来 */
+    s_async_q = xQueueCreate(VK_ASYNC_Q_LEN, sizeof(tx_item_t));
+    if (s_async_q != NULL) {
+        if (xTaskCreate(tx_task, "radio_tx", 3072, NULL, 3, NULL) != pdPASS) {
+            ESP_LOGE(TAG, "tx task create failed — async sends disabled");
+            vQueueDelete(s_async_q);
+            s_async_q = NULL;
+        }
+    } else {
+        ESP_LOGE(TAG, "async tx queue alloc failed");
+    }
 
     wifi_init_sta();
     ESP_ERROR_CHECK(esp_now_init());
@@ -373,6 +398,57 @@ bool radio_send_audio(const int16_t *samples, size_t count)
         xSemaphoreGive(s_tx_sem);
     }
     return radio_send(VK_PKT_AUDIO, samples, (uint8_t)(count * sizeof(int16_t)));
+}
+
+/* ======================= 异步发送通道（回调安全） =======================
+ *
+ * 背景（ESP-IDF 6.0.1 esp_now.h / esp_now.rst）:
+ *   · recv_cb 与 send_cb 都从 WiFi 任务里跑；
+ *   · 在 recv_cb 里等"发送完成" = 自己等自己，必然超时；
+ *   · 在回调里做长操作会阻塞整个 WiFi 任务（心跳/音频/ACK 全停）。
+ *
+ * 所以 OTA 的 ACK / INFO 回复走这条通道：回调里只 memcpy + 投递，
+ * 真正的 esp_now_send 在 tx_task（prio 3）里做，可以安全地等信号量。
+ * 深度 4 足够: 块 ACK 是严格串行的，突发的 BUSY/RETRY 也就几条。
+ */
+static void tx_task(void *arg)
+{
+    (void)arg;
+    tx_item_t it;
+    for (;;) {
+        if (xQueueReceive(s_async_q, &it, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        /* 这里是任务上下文, 等发送信号量是安全的（最多 30 ms） */
+        (void)radio_send((vk_pkt_type_t)it.type, it.data, it.len);
+    }
+}
+
+bool radio_send_async(vk_pkt_type_t type, const void *payload, uint8_t len)
+{
+    if (s_async_q == NULL) {
+        return false;
+    }
+    if (len > VK_ESPNOW_MAX) {
+        return false;
+    }
+    tx_item_t it;
+    it.type = (uint8_t)type;
+    it.len = len;
+    if (len && payload) {
+        memcpy(it.data, payload, len);
+    }
+    if (xQueueSend(s_async_q, &it, 0) != pdTRUE) {
+        /* 队列满: 丢这一条。ACK 丢了接收端会整块重传，代价远小于阻塞回调。 */
+        s_async_drop++;
+        return false;
+    }
+    return true;
+}
+
+uint32_t radio_async_dropped(void)
+{
+    return s_async_drop;
 }
 
 void radio_send_pair_req(void)

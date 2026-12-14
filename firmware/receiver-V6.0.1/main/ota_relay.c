@@ -38,8 +38,13 @@ static const char *TAG = "ota";
  * 否则接收端还在重试、web 那边已经判超时并发 ABORT，两边各说各话。
  *
  *   BEGIN : 3 × 5000 + 50 × 100 = 20000 ms  <  web START  25000 ms  (余 5 s)
- *   块    : 3 × 1500 + 15 × 100 =  6000 ms  <  web ACK     8000 ms  (余 2 s)
  *   收尾  : 8000 + 2000 + 6000 = 16000 ms   <  web FINISH 30000 ms  (余 14 s)
+ *   块    : **由 OTA_BLOCK_BUDGET_MS(6000) 硬性截断** < web ACK 8000 ms (余 2 s)
+ *
+ * 块这一行以前写的是 "3 × 1500 + 15 × 100 = 6000 ms"，把发送时间漏在外面了：
+ * 单包最坏 (名额 120 ms + 退避) × 3 次尝试 ≈ 370 ms，18 包 6.6 s，再乘 3 轮就是
+ * 20 s —— 早就越过 web 的 8 s。所以块的预算不能靠"次数 × 超时"这个加和推算，
+ * 必须有一个真正的时间闸门（见 OTA_BLOCK_BUDGET_MS）。
  */
 /*
  * BEGIN 的等待预算。
@@ -57,10 +62,30 @@ static const char *TAG = "ota";
 #define OTA_INFO_TIMEOUT_MS 2000u    /* 收尾失败时用 INFO 复核手柄状态 */
 /* 最坏收尾 = 8 + 2 + 6 = 16 s < web 的 30 s */
 #define OTA_MAX_ATTEMPT    3u        /* 一块最多发 3 次（首发 + 2 次重传） */
-#define OTA_ESP_NOW_PUSH   5u
+/*
+ * 单块的**总预算**（含 18 包发送时间、重传、BUSY 等待）。
+ *
+ * 为什么必须有这条硬上限:
+ *   重传次数 × (发送时间 + ACK 超时) 是乘积关系，不是加和 —— 一旦驱动 TX 队列
+ *   被占住，单包最坏 (名额 120 ms + 退避) × 3 次尝试 ≈ 370 ms，18 包就是 6.6 s，
+ *   乘 3 轮 = 20 s，早就越过 web 的 8 s 单块预算。倒挂的后果不是"慢"，而是
+ *   **web 先发 ABORT 把还在跑的会话掐掉**，用户看到的是随机失败。
+ * 这里把它钉成 6 s（web 8 s 的 75%），保证任何情况下都是接收端先给出结论，
+ * web 的 8 s 只用来兜"接收端已经失联"。
+ */
+#define OTA_BLOCK_BUDGET_MS 6000u
+#define OTA_ESP_NOW_PUSH   3u
 /* 手持端报 BUSY 时的退避与上限: 写一块 20~40 ms, 100 ms 足够;
  * 上限 10 次 (1 s) 防止对方卡死时无限等。 */
 #define OTA_BUSY_WAIT_MS   100u
+/*
+ * 单包发送预算（交给 radio.c 的统一 TX 调度，不是死等）。
+ * 一块 18 包，每包最坏 120 ms 名额等待 → 理论最坏 2.2 s，
+ * 但正常情况下一包 3~5 ms；真正的护栏是 OTA_ACK_TIMEOUT_MS 的块级预算。
+ * 这里给 120 ms 是为了"队列满时短暂等待"，而不是把等待无限拉长。
+ */
+#define OTA_TX_WAIT_MS     120u
+#define OTA_CTRL_TX_WAIT_MS 60u
 /*
  * BUSY 上限分两处, 语义不同, 不要合并:
  *   · BEGIN 阶段: 手持端在擦分区, 可能要几秒 → 100 ms × 50 = 5 s;
@@ -115,12 +140,24 @@ typedef struct {
  */
 typedef struct {
     uint32_t magic;
-    uint32_t stage;   /* 1=begin 2=send_block 3=wait_ack 4=finish */
+    uint32_t stage;   /* 1=begin 2=send_block 3=wait_ack 4=finish 5=abort 6=usb */
     uint32_t block;
     uint32_t index;
     uint32_t stack_left;
     uint32_t heap_free;
     uint32_t count;   /* 重启次数 */
+    /* ---- 第二轮补充的取证字段（结构只能加在后面，旧值靠 magic 校验）---- */
+    uint32_t gen;         /* 第几代 OTA 会话 */
+    uint32_t heap_min;    /* 历史最小空闲堆 */
+    uint32_t heap_largest;/* 最大连续空闲块（碎片指标） */
+    uint32_t tx_err;      /* 最近一次 esp_now_send 错误码 */
+    uint32_t tx_inflight; /* 崩前在途包数 */
+    uint32_t ack_block;   /* 最近一次拿到的 ACK 块号 */
+    uint32_t ack_status;  /* 最近一次 ACK 状态 */
+    uint32_t reset_reason;/* 上一次复位原因（本段是否有效由 magic 决定） */
+    uint32_t tx_nomem;    /* NO_MEM 累计 */
+    uint32_t tx_timeout;  /* 名额等待超时累计 */
+    uint32_t tx_cb_lost;  /* 发送完成回调丢失累计 */
 } ota_crash_mark_t;
 
 RTC_NOINIT_ATTR static ota_crash_mark_t s_mark;
@@ -176,12 +213,23 @@ static bool s_text_suppress;
 /* 手持端 ACK（wifi 任务写，ota 任务读） */
 static volatile uint16_t s_ack_block;
 static volatile uint8_t  s_ack_status;
+/*
+ * ACK 属于哪一代会话。
+ * 0 = 手持端是旧固件（ACK 载荷只有 4 B），此时退化成"不校验代数"。
+ * 非 0 时必须与 s_gen 相等才认，否则就是上一轮会话的迟到包 ——
+ * 块号每轮都从 0 重新开始，只比块号根本挡不住跨会话误匹配。
+ */
+static volatile uint16_t s_ack_gen;
+/* 最近一次 ACK 的快照，仅用于崩溃取证（与上面的临界区更新同步） */
+static volatile uint32_t s_ack_seen_block;
+static volatile uint32_t s_ack_seen_status;
 
 /* 最近一次串口活动（usb 任务写，ota 任务读） */
 static volatile uint32_t s_uart_ms;
 
 /* 会话（只由 ota 任务读写） */
 static volatile ota_st_t s_st; /* ota_task 写, app_task 读 (ota_relay_active) */
+static uint16_t s_gen;         /* 会话代数: 每 START 自增, 用来隔离跨会话 ACK */
 static uint32_t s_total_size;
 static uint32_t s_crc32;
 static uint32_t s_version;
@@ -190,6 +238,7 @@ static uint16_t s_blocks;
 static uint16_t s_acked_blocks;
 static uint32_t s_sent_bytes;  /* 已发给手柄的字节（含重传） */
 static uint32_t s_acked_bytes; /* 手柄确认收下的字节 */
+static uint32_t s_sessions;    /* 统计: 本次上电做过几次 OTA 会话 */
 
 /* 去重：web 的块超时比接收端的重传预算短时，它会把同一个 seq 再发一遍。
  * 已经确认过的块必须立刻回 OK，不能再走一次 ESP-NOW（手柄那边是陈旧块，只会丢）。 */
@@ -278,8 +327,9 @@ static void ack_drain(void)
     }
 }
 
-/* 等手持端对某个块的 ACK。返回 false = 超时。 */
-static bool wait_ota_ack(uint16_t block, uint8_t *status, uint32_t timeout_ms)
+/* 等手持端对某个块的 ACK。返回 false = 超时。
+ * gen 非 0 时，只有同代 ACK 才认（跨会话的迟到包一律丢弃并计数）。 */
+static bool wait_ota_ack(uint16_t block, uint16_t gen, uint8_t *status, uint32_t timeout_ms)
 {
     const int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
     for (;;) {
@@ -297,7 +347,15 @@ static bool wait_ota_ack(uint16_t block, uint8_t *status, uint32_t timeout_ms)
         portENTER_CRITICAL(&s_ack_mux);
         const uint16_t got = s_ack_block;
         const uint8_t got_status = s_ack_status;
+        const uint16_t got_gen = s_ack_gen;
         portEXIT_CRITICAL(&s_ack_mux);
+
+        if (got_gen != 0 && gen != 0 && got_gen != gen) {
+            /* 上一代会话的迟到 ACK：绝不能确认这一代的块 */
+            ESP_LOGW(TAG, "drop stale ACK gen %u (current %u) block %u", (unsigned)got_gen,
+                     (unsigned)gen, (unsigned)got);
+            continue;
+        }
         if (got == block) {
             *status = got_status;
             return true;
@@ -311,11 +369,18 @@ void ota_relay_on_radio(uint8_t type, const uint8_t *payload, uint8_t len)
 {
     if (type == VK_PKT_OTA_INFO) {
         /* 收尾失败时用它复核手柄到底有没有升上去（收尾 ACK 丢了但镜像已生效） */
-        if (payload && len >= sizeof(vk_ota_info_t)) {
+        /*
+         * 长度门槛按**旧结构**12 B 判，不能按 8 B。
+         * vk_ota_info_t 的 state 在偏移 8，len==8 时 memcpy 只到偏移 7，
+         * state 会读成 0=IDLE —— 收尾复核会把"其实可能已 DONE"误判成失败。
+         */
+        if (payload && len >= 12) {
+            /* 兼容旧固件: 老结构没有 gen 字段, 用 len 判断能读到多少 */
             vk_ota_info_t info;
-            memcpy(&info, payload, sizeof(info));
-            ESP_LOGI(TAG, "hh OTA info state=%u progress=%u%%",
-                     (unsigned)info.state, (unsigned)info.progress);
+            memset(&info, 0, sizeof(info));
+            memcpy(&info, payload, len < sizeof(info) ? (size_t)len : sizeof(info));
+            ESP_LOGI(TAG, "hh OTA info state=%u progress=%u%% gen=%u", (unsigned)info.state,
+                     (unsigned)info.progress, (unsigned)info.gen);
             s_info_state = info.state;
             if (s_info_sem) {
                 (void)xSemaphoreGive(s_info_sem);
@@ -339,6 +404,9 @@ void ota_relay_on_radio(uint8_t type, const uint8_t *payload, uint8_t len)
     portENTER_CRITICAL(&s_ack_mux);
     s_ack_block = ack.block;
     s_ack_status = ack.status;
+    s_ack_gen = (len >= 6) ? ack.gen : 0; /* 旧固件: 没有代数信息 */
+    s_ack_seen_block = ack.block;
+    s_ack_seen_status = ack.status;
     portEXIT_CRITICAL(&s_ack_mux);
     if (s_ack_sem) {
         (void)xSemaphoreGive(s_ack_sem);
@@ -558,17 +626,24 @@ static bool send_block(uint16_t seq, const uint8_t *data, uint16_t len)
 
         bool ok = false;
         for (uint8_t t = 0; t < OTA_ESP_NOW_PUSH && !ok; t++) {
-            ok = rx_radio_send(VK_PKT_OTA_DATA, &d, (uint8_t)sizeof(d));
+            /* 统一 TX 调度: OTA 抢名额, 心跳让路。单包最坏等 OTA_TX_WAIT_MS,
+             * 失败原因 (NO_MEM / 名额超时 / 驱动错) 由 radio.c 计数。 */
+            ok = rx_radio_send_prio(VK_PKT_OTA_DATA, &d, (uint8_t)sizeof(d), RX_TX_PRIO_OTA,
+                                    OTA_TX_WAIT_MS);
             if (!ok) {
-                /* 几乎都是驱动发送队列满（ESP_ERR_ESPNOW_NO_MEM），让一拍即好 */
-                ESP_LOGW(TAG, "esp-now busy: blk %u pkt %u retry %u",
-                         (unsigned)seq, (unsigned)index, (unsigned)(t + 1u));
-                vTaskDelay(1);
+                ESP_LOGW(TAG, "esp-now busy: blk %u pkt %u retry %u (err %d, inflight %u)",
+                         (unsigned)seq, (unsigned)index, (unsigned)(t + 1u),
+                         rx_radio_last_error(), (unsigned)rx_radio_tx_inflight());
+                /* 有界退避: 1 ms → 2 ms，绝不"快速无限重试" */
+                vTaskDelay(pdMS_TO_TICKS(1u << t));
             }
         }
         if (!ok) {
-            ESP_LOGE(TAG, "blk %u pkt %u/%u send failed", (unsigned)seq,
-                     (unsigned)index, (unsigned)((len + VK_OTA_DATA_MAX - 1) / VK_OTA_DATA_MAX));
+            ESP_LOGE(TAG, "blk %u pkt %u/%u send failed (nomem %lu cb_lost %lu)",
+                     (unsigned)seq, (unsigned)index,
+                     (unsigned)((len + VK_OTA_DATA_MAX - 1) / VK_OTA_DATA_MAX),
+                     (unsigned long)rx_radio_tx_nomem(), (unsigned long)rx_radio_tx_cb_lost());
+            mark_stage(5, seq, index); /* 5 = 发送失败 */
             return false;
         }
 
@@ -581,6 +656,11 @@ static bool send_block(uint16_t seq, const uint8_t *data, uint16_t len)
 }
 
 /* ============================== 会话控制 ============================== */
+
+/* 当前 ota_task 正在处理的槽（-1 = 不在处理）。
+ * 会话复位时绝不能把这个槽的忙标志清掉：清掉之后 CDC 侧会立刻复用它，
+ * 而我们手上还握着指向它的 data 指针 —— 那就是教科书式的 use-after-free。 */
+static int s_cur_slot = -1;
 
 static void session_reset(void)
 {
@@ -595,16 +675,67 @@ static void session_reset(void)
     s_acked_bytes = 0;
     s_last_ok_valid = false;
     s_last_ok_seq = 0;
+
+    /* 清 ACK 记账: 上一代的块号/状态不能留给下一代比对 */
+    portENTER_CRITICAL(&s_ack_mux);
+    s_ack_block = 0;
+    s_ack_status = 0xFF;
+    s_ack_gen = 0;
+    /* 取证快照也要清: 不清的话"这一代崩了"会报出上一代的 ACK 块号 */
+    s_ack_seen_block = 0;
+    s_ack_seen_status = 0xFF;
+    portEXIT_CRITICAL(&s_ack_mux);
+    ack_drain();
+    if (s_info_sem) {
+        while (xSemaphoreTake(s_info_sem, 0) == pdTRUE) {
+            /* 丢掉上一代的 INFO 回包门铃 */
+        }
+    }
+
+    /*
+     * 丢掉队列里属于旧会话的帧。
+     * 不做这一步的话，abort 之后 web 已经放弃的那一帧还会被处理，
+     * 于是"会话已复位、却还在给 web 回 ACK"，两侧状态就此错位。
+     */
+    if (s_q) {
+        uint8_t stale = 0;
+        while (xQueueReceive(s_q, &stale, 0) == pdTRUE) {
+            if (stale < OTA_SLOT_COUNT && (int)stale != s_cur_slot) {
+                s_slot_busy[stale] = false;
+            }
+        }
+    }
+
+    /* 会话结束即放开 NVS 写（OTA 期间的推迟写由 app 任务 flush） */
+    rx_radio_set_nvs_paused(false);
 }
 
-static void session_abort(const char *why)
+/*
+ * 结束一次会话。
+ *
+ * notify_peer = true 时先给手持端发 OTA_ABORT, 让它把 esp_ota_handle 释放掉。
+ * 顺序很重要: **先通知再清我方状态**。反过来会出现"接收端已 IDLE、手持端仍抱着
+ * 一个有效 handle"的窗口 —— 下一个 START 撞上去只能拿到 BUSY, 连撞 3 次就整次失败。
+ */
+static void session_teardown(const char *why, bool notify_peer)
 {
-    ESP_LOGW(TAG, "ota abort: %s", why);
-    /* 通知手持端丢掉未完成的 ota 句柄，别让它干等 30 s 超时 */
-    if (rx_radio_has_peer()) {
-        (void)rx_radio_send(VK_PKT_OTA_ABORT, NULL, 0);
+    const bool was_active = (s_st != OTA_ST_IDLE);
+    ESP_LOGW(TAG, "ota teardown: %s (state %d, gen %u)", why, (int)s_st, (unsigned)s_gen);
+    if (notify_peer && rx_radio_has_peer()) {
+        (void)rx_radio_send_prio(VK_PKT_OTA_ABORT, NULL, 0, RX_TX_PRIO_OTA, OTA_TX_WAIT_MS);
+        if (was_active) {
+            /* 给对端留出执行 esp_ota_abort 的时间，避免它把随后的 BEGIN 当成"又一轮" */
+            vTaskDelay(pdMS_TO_TICKS(30));
+        }
     }
     session_reset();
+    /*
+     * 受控收摊 → 清掉崩溃标记。
+     * 不清的话，web 取消一次、或 BEGIN 没等到确认而放弃，之后任何一次**正常**
+     * 重启都会在开机时误报 "last run ended inside OTA" —— 假阳性会盖掉真正的原因。
+     * （成功收尾的那条路径在 on_finish 里另有清理；崩溃时这个 magic 自然留着。）
+     */
+    s_mark.magic = 0;
 }
 
 /* ============================== 帧处理 ============================== */
@@ -639,12 +770,38 @@ static void on_start(const uint8_t *p, uint16_t len)
         return;
     }
 
-    if (s_st == OTA_ST_RECEIVING) {
-        ESP_LOGW(TAG, "START while receiving — restart session");
+    const bool prev_live = (s_st == OTA_ST_RECEIVING || s_st == OTA_ST_VERIFYING);
+    if (prev_live) {
+        ESP_LOGW(TAG, "START while receiving — tear down previous session first");
+    }
+    /*
+     * 先收掉上一代, 再开新的。
+     *
+     * 旧代码是 session_reset() 直接覆盖: 手上如果有一代还活着（例如上一轮 FINISH
+     * 的 ACK 丢了、手持端还在 VERIFYING），复位只清了我方计数, 手持端的
+     * esp_ota_handle 和分区擦除状态都还在, 下一个 BEGIN 只能换来 BUSY,
+     * 连撞 3 次 → 整次升级失败。这就是"第一次成功、第二次卡住"的直接成因之一。
+     */
+    /*
+     * 只有"上一代还活着"才给手持端发 OTA_ABORT。
+     * 无条件发的话，每次正常升级开头都先送一个 ABORT —— 手持端把它当成
+     * "作废当前 BEGIN"，于是紧接着的 BEGIN 被丢弃，接收端白等 5 s 再重发一次。
+     * 那 5 s 正好压在使用户观的"开始升级"上。
+     */
+    if (prev_live) {
+        session_teardown("new START", true);
+    } else {
+        session_reset();
     }
 
-    session_reset();
+    s_gen++;
+    if (s_gen == 0) {
+        s_gen = 1; /* 0 保留给"旧固件/无代数" */
+    }
+    s_sessions++;
     s_st = OTA_ST_RECEIVING;
+    /* OTA 期间禁止一切 NVS 写（擦页禁 cache/中断 → INT_WDT） */
+    rx_radio_set_nvs_paused(true);
     mark_stage(1, 0, 0); /* 一进会话就留痕: 首包前崩溃也能被看到 */
     s_total_size = total;
     s_crc32 = crc32;
@@ -659,10 +816,11 @@ static void on_start(const uint8_t *p, uint16_t len)
     begin.version = version;
     begin.block_size = block;
     begin.blocks = s_blocks;
+    begin.gen = s_gen;
 
-    ESP_LOGI(TAG, "START %lu B, %u blocks x %u B, crc32 0x%08lx, ver %lu",
-             (unsigned long)total, (unsigned)s_blocks, (unsigned)block,
-             (unsigned long)crc32, (unsigned long)version);
+    ESP_LOGI(TAG, "START #%u (gen %u) %lu B, %u blocks x %u B, crc32 0x%08lx, ver %lu",
+             (unsigned)s_sessions, (unsigned)s_gen, (unsigned long)total, (unsigned)s_blocks,
+             (unsigned)block, (unsigned long)crc32, (unsigned long)version);
 
     /* OTA_DESIGN §6 的时序：START → OTA_BEGIN → 手柄 esp_ota_begin → ACK(0,OK)
      * → 才回 web ACK(0)。手柄的 ota_client 收到 BEGIN 回 VK_OTA_SEQ_BEGIN 的 ACK。
@@ -673,28 +831,41 @@ static void on_start(const uint8_t *p, uint16_t len)
     /*
      * BUSY 与"失败"必须分开计数。
      *
-     * 手持端回 BUSY 表示"分区还在擦", 属于正常流控。如果用
+     * 手持端回 BUSY 表示"分区还在擦"或"上一代还没收干净", 属于正常流控。如果用
      * for(...attempt++) 再 continue, BUSY 照样吃掉一次尝试 ——
      * 擦除一旦超过 8 s, 两次毫秒级的 BUSY 就能把 3 次机会耗尽,
      * 于是接收端先 abort, web 那 25 s 预算根本用不上。
      */
     uint8_t attempt = 0;
     uint8_t busy = 0;
+    bool abort_sent = false;
     while (attempt < OTA_MAX_ATTEMPT) {
         if (busy >= OTA_BUSY_MAX) {
             ESP_LOGE(TAG, "handheld busy too long during BEGIN — give up");
+            mark_stage(5, 0, 0);
             break;
         }
-        if (!rx_radio_send(VK_PKT_OTA_BEGIN, &begin, (uint8_t)sizeof(begin))) {
-            ESP_LOGE(TAG, "OTA_BEGIN send failed (%u/%u)",
-                     (unsigned)attempt + 1u, OTA_MAX_ATTEMPT);
+        /*
+         * 连续 BUSY 说明"对端手上还有一个旧 handle"（典型: 上一轮没收到 ABORT，
+         * 或复位前 web 掉了线）。补一次 ABORT 把对端踢回 IDLE, 再重试 BEGIN；
+         * 只补一次, 不能变成 ABORT 风暴。
+         */
+        if (busy >= 2 && !abort_sent) {
+            abort_sent = true;
+            ESP_LOGW(TAG, "handheld stuck busy — send OTA_ABORT then retry BEGIN");
+            (void)rx_radio_send_prio(VK_PKT_OTA_ABORT, NULL, 0, RX_TX_PRIO_OTA, OTA_TX_WAIT_MS);
+            vTaskDelay(pdMS_TO_TICKS(80));
+            ack_drain();
+        }
+        if (!rx_radio_send_prio(VK_PKT_OTA_BEGIN, &begin, (uint8_t)sizeof(begin), RX_TX_PRIO_OTA,
+                                OTA_TX_WAIT_MS)) {
+            ESP_LOGE(TAG, "OTA_BEGIN send failed (%u/%u)", (unsigned)attempt + 1u, OTA_MAX_ATTEMPT);
             attempt++;
             continue;
         }
         uint8_t status = 0;
-        if (!wait_ota_ack(VK_OTA_SEQ_BEGIN, &status, OTA_BEGIN_TIMEOUT_MS)) {
-            ESP_LOGW(TAG, "OTA_BEGIN ack timeout (%u/%u)",
-                     (unsigned)attempt + 1u, OTA_MAX_ATTEMPT);
+        if (!wait_ota_ack(VK_OTA_SEQ_BEGIN, s_gen, &status, OTA_BEGIN_TIMEOUT_MS)) {
+            ESP_LOGW(TAG, "OTA_BEGIN ack timeout (%u/%u)", (unsigned)attempt + 1u, OTA_MAX_ATTEMPT);
             attempt++;
             continue;
         }
@@ -714,12 +885,13 @@ static void on_start(const uint8_t *p, uint16_t len)
     if (!ok) {
         ESP_LOGE(TAG, "OTA_BEGIN failed — abort session");
         uart_ack(0, OTA_UART_ST_FAIL);
-        session_abort("begin not acknowledged");
+        session_teardown("begin not acknowledged", true);
         return;
     }
 
     uart_ack(0, OTA_UART_ST_OK);
     uart_stat();
+    report_watermark("start");
 }
 
 static void on_chunk(const uint8_t *p, uint16_t len)
@@ -771,9 +943,17 @@ static void on_chunk(const uint8_t *p, uint16_t len)
      */
     uint8_t attempt = 0;
     uint8_t busy = 0;
+    const int64_t blk_deadline = esp_timer_get_time() + (int64_t)OTA_BLOCK_BUDGET_MS * 1000;
     while (attempt < OTA_MAX_ATTEMPT) {
         if (busy >= OTA_BUSY_MAX_BLOCK) {
             ESP_LOGE(TAG, "blk %u: handheld busy too long, give up", (unsigned)seq);
+            break;
+        }
+        if (esp_timer_get_time() >= blk_deadline) {
+            /* 见 OTA_BLOCK_BUDGET_MS 的说明: 先给出结论，绝不让 web 先超时 */
+            ESP_LOGE(TAG, "blk %u: %u ms budget exhausted (%u/%u attempts)", (unsigned)seq,
+                     (unsigned)OTA_BLOCK_BUDGET_MS, (unsigned)attempt, OTA_MAX_ATTEMPT);
+            mark_stage(5, seq, 0);
             break;
         }
         if (!send_block(seq, data, n)) {
@@ -785,7 +965,7 @@ static void on_chunk(const uint8_t *p, uint16_t len)
 
         mark_stage(3, seq, 0); /* 3 = 等块 ACK */
         uint8_t status = 0;
-        if (!wait_ota_ack(seq, &status, OTA_ACK_TIMEOUT_MS)) {
+        if (!wait_ota_ack(seq, s_gen, &status, OTA_ACK_TIMEOUT_MS)) {
             ESP_LOGW(TAG, "blk %u ack timeout %u ms (%u/%u)", (unsigned)seq,
                      (unsigned)OTA_ACK_TIMEOUT_MS, (unsigned)attempt + 1u, OTA_MAX_ATTEMPT);
             attempt++;
@@ -811,7 +991,7 @@ static void on_chunk(const uint8_t *p, uint16_t len)
         if (status == VK_OTA_ACK_FAIL) {
             ESP_LOGE(TAG, "blk %u handheld reports FAIL — abort", (unsigned)seq);
             uart_ack(seq, OTA_UART_ST_FAIL);
-            session_abort("handheld FAIL");
+            session_teardown("handheld FAIL", true);
             return;
         }
         /*
@@ -851,7 +1031,7 @@ static bool query_hh_state(uint8_t *state, uint32_t timeout_ms)
             /* 清掉更早的 info */
         }
     }
-    if (!rx_radio_send(VK_PKT_OTA_INFO, NULL, 0)) {
+    if (!rx_radio_send_prio(VK_PKT_OTA_INFO, NULL, 0, RX_TX_PRIO_OTA, OTA_TX_WAIT_MS)) {
         return false;
     }
     if (s_info_sem == NULL || xSemaphoreTake(s_info_sem, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
@@ -864,6 +1044,25 @@ static bool query_hh_state(uint8_t *state, uint32_t timeout_ms)
 static void on_finish(uint16_t len)
 {
     (void)len;
+    /*
+     * FINISH 必须幂等。
+     *
+     * web 的 FINISH 预算 30 s，期间它可能重发同一帧（用户切标签页把定时器饿死了、
+     * 或者它自己的重发逻辑触发）。旧代码在非 RECEIVING 状态一律回 FAIL ——
+     * 于是"镜像其实已经切好、手持端正在重启"的时刻收到一个重复 FINISH，
+     * web 会把它当成最终失败，而设备其实升级成功了：下一次升级再撞上
+     * 手持端重启中的链路 → 看起来就像"第二次升级必崩"。
+     * 这里改成：已经 DONE 就直接再回一次 OK；VERIFYING 就保持沉默继续等。
+     */
+    if (s_st == OTA_ST_DONE) {
+        ESP_LOGW(TAG, "FINISH repeated after DONE — reply OK (idempotent)");
+        uart_ack(s_blocks, OTA_UART_ST_OK);
+        return;
+    }
+    if (s_st == OTA_ST_VERIFYING) {
+        ESP_LOGW(TAG, "FINISH while verifying — handheld ACK will follow");
+        return;
+    }
     if (s_st != OTA_ST_RECEIVING) {
         ESP_LOGW(TAG, "FINISH ignored (state %d)", (int)s_st);
         uart_ack(s_blocks, OTA_UART_ST_FAIL);
@@ -880,14 +1079,15 @@ static void on_finish(uint16_t len)
              (unsigned)s_acked_blocks, (unsigned)s_blocks, (unsigned long)s_acked_bytes);
 
     ack_drain();
-    if (!rx_radio_send(VK_PKT_OTA_END, NULL, 0)) {
+    if (!rx_radio_send_prio(VK_PKT_OTA_END, NULL, 0, RX_TX_PRIO_OTA, OTA_TX_WAIT_MS)) {
         ESP_LOGE(TAG, "OTA_END send failed");
     }
 
     mark_stage(4, (uint32_t)s_blocks, 0); /* 4 = 收尾 */
     bool ok = false;
     uint8_t status = 0xFF;
-    if (wait_ota_ack(VK_OTA_SEQ_END, &status, OTA_END_TIMEOUT_MS) && status == VK_OTA_ACK_OK) {
+    if (wait_ota_ack(VK_OTA_SEQ_END, s_gen, &status, OTA_END_TIMEOUT_MS) &&
+        status == VK_OTA_ACK_OK) {
         ok = true;
     } else {
         /* 收尾 ACK 丢了，但镜像可能已经写好了：用 INFO 复核，别误报失败。
@@ -908,13 +1108,13 @@ static void on_finish(uint16_t len)
                  * 这里直接再等一轮，接那条迟早会到的 ACK。
                  */
                 ESP_LOGW(TAG, "handheld still verifying — keep waiting");
-                if (wait_ota_ack(VK_OTA_SEQ_END, &status, OTA_END_RETRY_TIMEOUT_MS) &&
+                if (wait_ota_ack(VK_OTA_SEQ_END, s_gen, &status, OTA_END_RETRY_TIMEOUT_MS) &&
                     status == VK_OTA_ACK_OK) {
                     ok = true;
                 }
             } else if (st == (uint8_t)OTA_ST_RECEIVING) {
-                if (rx_radio_send(VK_PKT_OTA_END, NULL, 0) &&
-                    wait_ota_ack(VK_OTA_SEQ_END, &status, OTA_END_RETRY_TIMEOUT_MS) &&
+                if (rx_radio_send_prio(VK_PKT_OTA_END, NULL, 0, RX_TX_PRIO_OTA, OTA_TX_WAIT_MS) &&
+                    wait_ota_ack(VK_OTA_SEQ_END, s_gen, &status, OTA_END_RETRY_TIMEOUT_MS) &&
                     status == VK_OTA_ACK_OK) {
                     ok = true;
                 } else {
@@ -929,8 +1129,11 @@ static void on_finish(uint16_t len)
     if (ok) {
         s_st = OTA_ST_DONE;
         ESP_LOGW(TAG, "OTA done — handheld verifies and reboots");
+        /* 会话结束 → 放开 OTA 期间压住的 NVS 写（peer / 授时由 app 任务落盘） */
+        rx_radio_set_nvs_paused(false);
         uart_ack(seq, OTA_UART_ST_OK);
         uart_stat();
+        report_watermark("done");
         /*
          * 成功收尾 → 清掉崩溃标记。
          * 不清的话, 之后任何一次重启 (包括正常拔插 USB、断电重来)
@@ -940,23 +1143,31 @@ static void on_finish(uint16_t len)
     } else {
         ESP_LOGE(TAG, "OTA_END failed — handheld keeps the old image");
         uart_ack(seq, OTA_UART_ST_FAIL);
-        session_abort("end not acknowledged");
+        session_teardown("end not acknowledged", true);
     }
 }
 
 static void on_abort(uint16_t len)
 {
     (void)len;
-    if (s_st != OTA_ST_IDLE) {
-        ESP_LOGW(TAG, "ABORT from web — stop current session");
-    } else {
-        ESP_LOGI(TAG, "ABORT from web (idle)");
+    /*
+     * ABORT 幂等：只在一代会话还活着时才真的收摊。
+     * 旧代码不管状态一律发 OTA_ABORT + 复位 —— web 的取消路径和失败路径
+     * 会各发一次，手持端收到两个 ABORT 就多跑两遍 esp_ota_abort，
+     * 而第二次是在 handle 已经释放之后（对端只能靠幂等自保）。
+     */
+    if (s_st == OTA_ST_IDLE) {
+        ESP_LOGI(TAG, "ABORT from web (already idle) — ignored");
+        return;
     }
-    session_abort("web abort");
+    ESP_LOGW(TAG, "ABORT from web — stop current session (state %d)", (int)s_st);
+    session_teardown("web abort", true);
 }
 
 static void handle_frame(uint8_t slot)
 {
+    /* 会话复位要用它判断"哪个槽不能碰"（见 session_reset 的说明） */
+    s_cur_slot = (int)slot;
     ota_frame_t *f = &s_slot[slot];
     const uint8_t type = f->buf[0];
     const uint16_t len = f->len;
@@ -968,6 +1179,7 @@ static void handle_frame(uint8_t slot)
         ESP_LOGE(TAG, "type 0x%02x dropped (crc16 bad)", type);
         uart_ack(seq, OTA_UART_ST_FAIL);
         s_slot_busy[slot] = false;
+        s_cur_slot = -1;
         return;
     }
 
@@ -994,6 +1206,7 @@ static void handle_frame(uint8_t slot)
     }
 
     s_slot_busy[slot] = false;
+    s_cur_slot = -1;
 }
 
 /* ============================== 任务 ============================== */
@@ -1007,6 +1220,27 @@ static void handle_frame(uint8_t slot)
  * 下次启动第一条日志就能看到 —— 比任何推测都准。
  */
 
+static uint32_t internal_free(void)
+{
+    return (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+static uint32_t internal_largest(void)
+{
+    return (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+/*
+ * 阶段打点：把"死在哪、当时资源什么状态"写进 RTC。
+ *
+ * 只写串口没用：接收端重启后串口日志从头开始，而现场往往没接 USB 转串口。
+ * 这些字段合起来能回答三个问题：
+ *   · 是不是栈没了        → stack_left
+ *   · 是不是内部 RAM 耗尽 → heap_free / heap_largest（碎片）
+ *   · 是不是无线发不出去  → tx_err / tx_nomem / tx_timeout / tx_cb_lost / inflight
+ * 再加 reset_reason，panic / INT_WDT / task WDT / brownout 就能直接区分，
+ * 不必靠"大概是内存问题"这种猜测（供电问题也不会被误判成软件 bug）。
+ */
 static void mark_stage(uint32_t stage, uint32_t block, uint32_t index)
 {
     s_mark.stage = stage;
@@ -1014,6 +1248,22 @@ static void mark_stage(uint32_t stage, uint32_t block, uint32_t index)
     s_mark.index = index;
     s_mark.stack_left = (uint32_t)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t));
     s_mark.heap_free = (uint32_t)esp_get_free_heap_size();
+    s_mark.heap_min = (uint32_t)esp_get_minimum_free_heap_size();
+    s_mark.heap_largest = internal_largest();
+    s_mark.gen = (uint32_t)s_gen;
+    s_mark.tx_err = (uint32_t)rx_radio_last_error();
+    s_mark.tx_inflight = rx_radio_tx_inflight();
+    s_mark.tx_nomem = rx_radio_tx_nomem();
+    s_mark.tx_timeout = rx_radio_tx_timeout();
+    s_mark.tx_cb_lost = rx_radio_tx_cb_lost();
+    /* 与 ota_relay_on_radio 的写入配对: 同一临界区读，避免撕裂组合 */
+    portENTER_CRITICAL(&s_ack_mux);
+    s_mark.ack_block = s_ack_seen_block;
+    s_mark.ack_status = s_ack_seen_status;
+    portEXIT_CRITICAL(&s_ack_mux);
+    /* 本段启动时的复位原因（与 report 里当场读的那次不是同一件事: 那个是"上一次"，
+     * 这个是"启动这一次"，两者放在一起才能判断"是不是带病继续跑"） */
+    s_mark.reset_reason = (uint32_t)esp_reset_reason();
     s_mark.magic = OTA_MARK_MAGIC;
 }
 
@@ -1053,15 +1303,35 @@ void ota_relay_report_last_crash(void)
         return;
     }
     s_mark.count++;
+    static const char *const stage_name[] = {
+        "?", "BEGIN(擦分区)", "SEND(发块)", "WAIT_ACK(等确认)", "FINISH(收尾)",
+        "ABORT/TX_FAIL", "USB",
+    };
+    const uint32_t st = s_mark.stage < (sizeof(stage_name) / sizeof(stage_name[0]))
+                            ? s_mark.stage
+                            : 0u;
     ESP_LOGW(TAG, "=== last run ended inside OTA ===");
-    ESP_LOGW(TAG, "  stage=%lu block=%lu index=%lu",
-             (unsigned long)s_mark.stage, (unsigned long)s_mark.block,
-             (unsigned long)s_mark.index);
-    ESP_LOGW(TAG, "  stack_left=%lu B  heap_free=%lu B  (panic #%lu)",
+    ESP_LOGW(TAG, "  stage=%lu (%s) gen=%lu block=%lu index=%lu",
+             (unsigned long)s_mark.stage, stage_name[st], (unsigned long)s_mark.gen,
+             (unsigned long)s_mark.block, (unsigned long)s_mark.index);
+    ESP_LOGW(TAG, "  stack_left=%lu B  heap_free=%lu B  heap_min=%lu B  largest=%lu B  (crash #%lu)",
              (unsigned long)s_mark.stack_left, (unsigned long)s_mark.heap_free,
+             (unsigned long)s_mark.heap_min, (unsigned long)s_mark.heap_largest,
              (unsigned long)s_mark.count);
+    ESP_LOGW(TAG, "  radio: last_err=%ld inflight=%lu nomem=%lu timeout=%lu cb_lost=%lu",
+             (long)s_mark.tx_err, (unsigned long)s_mark.tx_inflight,
+             (unsigned long)s_mark.tx_nomem, (unsigned long)s_mark.tx_timeout,
+             (unsigned long)s_mark.tx_cb_lost);
+    ESP_LOGW(TAG, "  last ack: block=%lu status=%lu  boot_reset=%lu", (unsigned long)s_mark.ack_block,
+             (unsigned long)s_mark.ack_status, (unsigned long)s_mark.reset_reason);
     if (s_mark.stack_left < 512u) {
         ESP_LOGE(TAG, "  >>> stack_left < 512 B — 栈溢出是最可能的原因");
+    }
+    if (s_mark.heap_largest < 4096u) {
+        ESP_LOGE(TAG, "  >>> largest internal block < 4 KB — 内部 RAM 碎片化, WiFi 驱动分配会失败");
+    }
+    if (s_mark.tx_nomem > 0u || s_mark.tx_cb_lost > 0u) {
+        ESP_LOGE(TAG, "  >>> esp_now TX 出现过 NO_MEM/回调丢失 — 发送路径压力是重点嫌疑");
     }
     s_mark.magic = 0; /* 只报一次 */
 }
@@ -1070,10 +1340,14 @@ void ota_relay_report_last_crash(void)
 static void report_watermark(const char *when)
 {
     const UBaseType_t stack_left = uxTaskGetStackHighWaterMark(NULL);
-    ESP_LOGW(TAG, "[%s] stack_left=%u B (words=%u)  heap_free=%lu B  min_ever=%lu B",
-             when, (unsigned)(stack_left * sizeof(StackType_t)), (unsigned)stack_left,
+    ESP_LOGW(TAG, "[%s] stack_left=%u B  heap_free=%lu B  min_ever=%lu B  int_free=%lu B"
+                  "  int_largest=%lu B  tx(ok=%lu nomem=%lu timeout=%lu lost=%lu inflight=%lu)",
+             when, (unsigned)(stack_left * sizeof(StackType_t)),
              (unsigned long)esp_get_free_heap_size(),
-             (unsigned long)esp_get_minimum_free_heap_size());
+             (unsigned long)esp_get_minimum_free_heap_size(), (unsigned long)internal_free(),
+             (unsigned long)internal_largest(), (unsigned long)rx_radio_tx_ok(),
+             (unsigned long)rx_radio_tx_nomem(), (unsigned long)rx_radio_tx_timeout(),
+             (unsigned long)rx_radio_tx_cb_lost(), (unsigned long)rx_radio_tx_inflight());
 }
 
 static void ota_task(void *arg)
@@ -1098,7 +1372,7 @@ static void ota_task(void *arg)
             const uint32_t idle = now_ms() - s_uart_ms;
             if (idle > OTA_UART_IDLE_ABORT_MS) {
                 ESP_LOGW(TAG, "no uart data for %lu ms", (unsigned long)idle);
-                session_abort("uart idle");
+                session_teardown("uart idle", false);
             }
         }
     }

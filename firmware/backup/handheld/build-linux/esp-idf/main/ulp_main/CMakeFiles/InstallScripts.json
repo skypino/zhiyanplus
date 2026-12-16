@@ -1,7 +1,0 @@
-{
-	"InstallScripts" : 
-	[
-		"/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/esp-idf/main/ulp_main/cmake_install.cmake"
-	],
-	"Parallel" : false
-}

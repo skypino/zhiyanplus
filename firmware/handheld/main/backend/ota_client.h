@@ -56,15 +56,15 @@ void ota_client_init(void);
 /** 处理一个 OTA 相关包。返回 true 表示这个包被 OTA 模块消费了。 */
 bool ota_client_on_packet(uint8_t type, const uint8_t *payload, uint8_t len);
 
-/** 是否正在升级中 (用于关 eco / 停音频 / UI 进度)。 */
+/** 是否正在升级中 (用于关 eco / 停音频 / UI 进度 / 阻止息屏与深睡)。 */
 bool ota_client_is_active(void);
 
 /**
- * 是否应该阻止进入 deep sleep。
+ * 是否应该阻止息屏与进入 deep sleep。
  *
- * 比 is_active() 更宽松: 除了"正在升级", 还包括收到 OTA 包后的 2 分钟宽限窗口。
- * 深睡/息屏判断必须用这个而不是 is_active() ——
- * 否则"用户点了开始、web 还在算 CRC32"那段空窗里设备会睡过去。
+ * 与 ota_client_is_active() 语义严格一致: 仅当 OTA 真正处于活动状态时返回 true
+ * (从合法 OTA_BEGIN 入队起覆盖分区擦除、收包写 Flash、校验及重启前准备;
+ * 普通连接、心跳、收到迟到包或升级中止/失败/超时清理后均返回 false)。
  */
 bool ota_client_blocks_sleep(void);
 

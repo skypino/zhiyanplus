@@ -151,25 +151,34 @@ static void apply_unix(uint32_t unix_time)
 
 /* ------------------------------------------------------------------ 主机指令 */
 
+static void eco_apply_off(void)
+{
+    s_eco = false;
+    radio_set_modem_sleep(false);
+    idle_set_eco(false);
+}
+
 static void apply_backlight(uint8_t duty)
 {
-    if (duty != s_saved_bl) {
+    bool changed = (duty != s_saved_bl);
+    if (changed) {
         s_saved_bl = duty;
         settings_save_backlight(duty);
+        idle_note_activity();
     }
-    idle_note_activity();
     backlight_set(duty);
     ESP_LOGI(TAG, "backlight %u", (unsigned)duty);
 }
 
 static void apply_idle_blank(bool enabled)
 {
-    if (enabled != s_saved_idle_en) {
+    bool changed = (enabled != s_saved_idle_en);
+    if (changed) {
         s_saved_idle_en = enabled;
         settings_save_idle_enabled(enabled);
+        idle_note_activity();
     }
     idle_set_enabled(enabled);
-    idle_note_activity();
     ESP_LOGI(TAG, "idle blank %s", enabled ? "on" : "off");
 }
 
@@ -179,12 +188,13 @@ static void apply_idle_timeout(uint16_t timeout_sec)
         return; /* 0 = 保持当前设定 (eco 的覆盖由 idle_monitor 处理) */
     }
     idle_set_timeout_ms((uint32_t)timeout_sec * 1000u);
-    if (idle_get_timeout_ms() != s_saved_idle_ms) {
-        s_saved_idle_ms = idle_get_timeout_ms();
+    uint32_t cur = idle_get_timeout_ms();
+    if (cur != s_saved_idle_ms) {
+        s_saved_idle_ms = cur;
         settings_save_idle_timeout_ms(s_saved_idle_ms);
+        idle_note_activity();
     }
-    idle_note_activity();
-    ESP_LOGI(TAG, "idle timeout %u ms", (unsigned)idle_get_timeout_ms());
+    ESP_LOGI(TAG, "idle timeout %u ms", (unsigned)cur);
 }
 
 static void apply_eco_radio(bool enabled)
@@ -195,24 +205,19 @@ static void apply_eco_radio(bool enabled)
     }
     /*
      * OTA 期间无论如何不打开 modem sleep。
-     *
-     * 这个函数会被"链路刚建立"等事件调用 (link-up 时推一次用户偏好),
-     * 如果不判 OTA, 升级途中一旦链路抖动恢复, 就会把 PS 重新打开,
-     * 之后 ESP-NOW 收包变成占空比唤醒, OTA 包大批丢失 → 反复重传。
-     * 用户偏好仍然记在 s_saved_eco 里, OTA 结束后 app 主循环会恢复。
      */
     if (enabled && ota_client_is_active()) {
         ESP_LOGW(TAG, "eco suppressed during OTA");
-        enabled = false;
-        s_eco = false;
-        radio_set_modem_sleep(false);
-        idle_set_eco(false);
+        eco_apply_off();
         return;
     }
+    bool changed = (enabled != s_eco);
     s_eco = enabled;
     radio_set_modem_sleep(enabled);
     idle_set_eco(enabled);
-    idle_note_activity();
+    if (changed) {
+        idle_note_activity();
+    }
     ESP_LOGI(TAG, "eco radio %s", enabled ? "on" : "off");
 }
 
@@ -243,11 +248,14 @@ static void handle_pair_ack(const rx_evt_t *ev)
     if (!(peer[0] | peer[1] | peer[2] | peer[3] | peer[4] | peer[5])) {
         return;
     }
-    radio_set_peer(peer);
+    bool new_peer = !radio_has_peer() || !radio_peer_matches(peer);
+    if (new_peer) {
+        radio_set_peer(peer);
+        idle_note_activity();
+    }
     apply_unix(ev->unix_time);
     s_link = APP_LINKED;
-    idle_note_activity();
-    ESP_LOGI(TAG, "pair ack");
+    ESP_LOGI(TAG, "pair ack%s", new_peer ? " (new)" : "");
 }
 
 /* ------------------------------------------------------------------ RX */
@@ -457,6 +465,95 @@ static vk_ui_model_t make_ui(void)
     return m;
 }
 
+static const char *link_state_name(app_link_t link)
+{
+    switch (link) {
+    case APP_PAIRING:
+        return "PAIRING";
+    case APP_LINKED:
+        return "LINKED";
+    case APP_AWAY:
+        return "AWAY";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+typedef struct {
+    bool valid;
+    bool enabled;
+    uint32_t timeout_ms;
+    bool blanked;
+    bool ota_active;
+    app_link_t link_state;
+    bool eco_enabled;
+    bool talking;
+    bool osd_active;
+    bool key_hold;
+    const char *reason;
+} sleep_diag_t;
+
+static void log_sleep_diag_if_changed(bool ota_active)
+{
+    static sleep_diag_t s_prev;
+
+    const bool enabled = idle_get_enabled();
+    const uint32_t timeout_ms = idle_get_timeout_ms();
+    const bool blanked = idle_is_blanked();
+    const bool key_hold = (s_hold == VK_UI_YES || s_hold == VK_UI_NO);
+    const char *reason = "IDLE_COUNTING";
+    if (ota_active) {
+        reason = "OTA_ACTIVE";
+    } else if (!enabled && !s_eco) {
+        reason = "AUTO_BLANK_DISABLED";
+    } else if (s_talking) {
+        reason = "TALKING";
+    } else if (key_hold) {
+        reason = "KEY_HOLD";
+    } else if (s_osd_on) {
+        reason = "OSD_ACTIVE";
+    } else if (blanked) {
+        reason = "BLANKED";
+    }
+
+    const sleep_diag_t cur = {
+        .valid = true,
+        .enabled = enabled,
+        .timeout_ms = timeout_ms,
+        .blanked = blanked,
+        .ota_active = ota_active,
+        .link_state = s_link,
+        .eco_enabled = s_eco,
+        .talking = s_talking,
+        .osd_active = s_osd_on,
+        .key_hold = key_hold,
+        .reason = reason,
+    };
+
+    if (!s_prev.valid ||
+        s_prev.enabled != cur.enabled ||
+        s_prev.timeout_ms != cur.timeout_ms ||
+        s_prev.blanked != cur.blanked ||
+        s_prev.ota_active != cur.ota_active ||
+        s_prev.link_state != cur.link_state ||
+        s_prev.eco_enabled != cur.eco_enabled ||
+        s_prev.talking != cur.talking ||
+        s_prev.osd_active != cur.osd_active ||
+        s_prev.key_hold != cur.key_hold ||
+        s_prev.reason == NULL ||
+        strcmp(s_prev.reason, cur.reason) != 0) {
+        s_prev = cur;
+        ESP_LOGI(TAG,
+                 "[SLEEP] idle_diag reason=%s enabled=%d timeout_ms=%lu blanked=%d "
+                 "ota_active=%d link_state=%s eco_enabled=%d talking=%d "
+                 "osd_active=%d key_hold=%d",
+                 cur.reason, (int)cur.enabled, (unsigned long)cur.timeout_ms,
+                 (int)cur.blanked, (int)cur.ota_active,
+                 link_state_name(cur.link_state), (int)cur.eco_enabled,
+                 (int)cur.talking, (int)cur.osd_active, (int)cur.key_hold);
+    }
+}
+
 static void publish_ui(void)
 {
     vk_ui_model_t ui = make_ui();
@@ -587,9 +684,8 @@ static void app_task(void *arg)
         /* OTA 超时检查 (30 s 无包自动中止, 避免卡在 RECEIVING) */
         ota_client_tick(t);
 
-        /* 说话 / 按住 Yes-No / 配对中 / OSD 常亮。 */
-        if (s_talking || s_osd_on || s_hold == VK_UI_YES || s_hold == VK_UI_NO ||
-            s_link == APP_PAIRING) {
+        /* 说话 / 按住 Yes-No / OSD 常亮期间保持活动 (正常连接与未配对空闲不阻断自动息屏)。 */
+        if (s_talking || s_osd_on || s_hold == VK_UI_YES || s_hold == VK_UI_NO) {
             idle_note_activity();
         }
 
@@ -641,22 +737,19 @@ static void app_task(void *arg)
         }
 
         /*
-         * 升级期间必须 RF 常开、心跳放慢:
-         *   · eco 的占空比唤醒会丢掉大量 OTA 包, 导致反复重传;
-         *   · 心跳包仍在发, 会抢带宽 —— 降到 1 Hz 就够维持链路活性。
+         * 升级期间必须 RF 常开:
+         *   eco 的占空比唤醒会丢掉大量 OTA 包, 导致反复重传。
          */
         static bool ota_was_active;
         if (ota && s_eco) {
-            s_eco = false;
-            radio_set_modem_sleep(false);
-            idle_set_eco(false);
+            eco_apply_off();
             ESP_LOGW(TAG, "eco off for OTA");
         }
         /* 升级结束 (成功重启除外) 要把用户设的 eco 偏好恢复回去,
          * 否则一次升级之后设备就一直全速跑, 电池白耗。 */
         if (!ota && ota_was_active) {
             ota_was_active = false;
-            if (settings_load_eco()) {
+            if (s_saved_eco) {
                 apply_eco_radio(true);
                 ESP_LOGI(TAG, "eco restored after OTA");
             }
@@ -707,6 +800,7 @@ static void app_task(void *arg)
             }
         }
 
+        log_sleep_diag_if_changed(ota);
         publish_ui();
         vTaskDelay(pdMS_TO_TICKS(idle_is_blanked() ? APP_LOOP_BLANK_MS : APP_LOOP_MS));
     }

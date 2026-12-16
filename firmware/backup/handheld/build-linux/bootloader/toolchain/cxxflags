@@ -1,6 +1,0 @@
-"-specs=/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/handheld/build-linux/bootloader/specs/picolibc.specs"
--mlongcalls
--fno-builtin-memcpy
--fno-builtin-memset
--fno-builtin-bzero
--fno-rtti

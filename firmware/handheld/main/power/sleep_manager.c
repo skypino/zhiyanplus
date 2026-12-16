@@ -156,14 +156,57 @@ bool power_woke_on_low_battery(void)
 
 bool power_enter_deep_sleep(void)
 {
+    /* 0. 二次确认: 从 power_task 检查到这里之间可能刚好开始 OTA。 */
+    if (ota_client_blocks_sleep()) {
+        ESP_LOGI(TAG, "[SLEEP] blocked reason=OTA_ACTIVE (stage=pre_sleep)");
+        idle_note_activity();
+        return false;
+    }
+
+    /* 1. 给 UI 任务一点时间收尾 (它可能正在一次 SPI 事务里), 此时背光本已由 UI 熄灭。 */
+    vTaskDelay(pdMS_TO_TICKS(50));
+
+    /* 2. 复检: 这 50ms 里可能开始 OTA、用户刚唤醒屏幕、或仍有按键按住。
+     *    OTA 场景通过 idle_note_activity() 走 ui_task 先重绘再亮屏, 不直接硬开背光。 */
+    if (ota_client_blocks_sleep()) {
+        ESP_LOGI(TAG, "[SLEEP] blocked reason=OTA_ACTIVE (stage=settle)");
+        idle_note_activity();
+        return false;
+    }
+    if (!idle_is_blanked()) {
+        ESP_LOGI(TAG, "abort sleep: re-blanked during settle");
+        return false;
+    }
+    if (buttons_raw_mask() != 0) {
+        ESP_LOGI(TAG, "abort sleep: key still held");
+        return false;
+    }
+
     power_rtc_state_t *st = power_state();
+
+    /* 3. 记录时间基线, 供唤醒后恢复 wall clock。 */
+    {
+        const time_t wall = time(NULL);
+        if (wall > (time_t)POWER_UNIX_SANE_MIN) {
+            st->unix_at_sleep = (uint32_t)wall;
+            st->rtc_us_at_sleep = esp_rtc_get_time_us();
+            st->time_valid_at_sleep = 1;
+        } else {
+            /* 还没同步过时间: 不记录, 唤醒后显示 "--:--" 等网络时间。 */
+            st->time_valid_at_sleep = 0;
+        }
+    }
+
+    /* 4. 灭背光与停外设之前最后一次无窗口复检 (先停 mic 再停 WiFi)。 */
+    if (ota_client_blocks_sleep()) {
+        ESP_LOGI(TAG, "[SLEEP] blocked reason=OTA_ACTIVE (stage=pre_hw_stop)");
+        idle_note_activity();
+        return false;
+    }
+
     st->sleep_count++;
 
-    /* 睡眠前把最后一次可信电量记下来, 唤醒后可以立刻显示, 不必等 ADC 稳定。
-     * 用 common 里的同一套换算, 避免这里另立一套曲线。
-     *
-     * 两个前提: ① ULP 至少成功启动过一次 (否则 RTC_SLOW_MEM 是随机值, 读是 UB);
-     *          ② 用 volatile 读, 这些变量由另一个处理器写。 */
+    /* 睡眠前把最后一次可信电量记下来, 唤醒后可以立刻显示, 不必等 ADC 稳定。 */
 #if CONFIG_ULP_COPROC_ENABLED
     if (st->ulp_started) {
         const volatile uint32_t *p_mv = &ulp_battery_mv;
@@ -179,63 +222,9 @@ bool power_enter_deep_sleep(void)
              (unsigned)st->sleep_count, (unsigned)SLEEP_AFTER_BLANK_MS,
              (unsigned long long)SLEEP_WAKE_PIN_MASK);
 
-    /* 0. 记录时间基线, 供唤醒后恢复 wall clock。
-     *    必须在真正断电前的最后时刻采: esp_rtc_get_time_us() 与 time(NULL)
-     *    之间隔得越久, 恢复出来的时间就把这段延迟算进睡眠时长里。 */
-    {
-        const time_t wall = time(NULL);
-        if (wall > (time_t)POWER_UNIX_SANE_MIN) {
-            st->unix_at_sleep = (uint32_t)wall;
-            st->rtc_us_at_sleep = esp_rtc_get_time_us();
-            st->time_valid_at_sleep = 1;
-        } else {
-            /* 还没同步过时间: 不记录, 唤醒后显示 "--:--" 等网络时间。 */
-            st->time_valid_at_sleep = 0;
-        }
-    }
-
-    /* 0b. 二次确认: 从 power_task 检查到这里之间可能刚好开始 OTA
-     *     (升级包在 WiFi 回调里处理, 与这个任务并不同步)。 */
-    if (ota_client_blocks_sleep()) {
-        ESP_LOGI(TAG, "abort sleep: OTA just started");
-        return false;
-    }
-
-    /* 1. 先灭背光: 睡眠瞬间屏幕不能有残影。 */
     backlight_blank(true);
 
-    /* 2. 给 UI 任务一点时间收尾 (它可能正在一次 SPI 事务里)。 */
-    vTaskDelay(pdMS_TO_TICKS(50));
-
-    /* 2b. 复检: 这 50ms 里用户可能按了键 (idle_monitor 会立刻解息屏),
-     *     此时必须放弃入睡并恢复背光, 否则会出现"刚点亮就被断电"的假死感。 */
-    if (ota_client_blocks_sleep()) {
-        ESP_LOGI(TAG, "abort sleep: OTA started during settle");
-        backlight_blank(false);
-        return false;
-    }
-    if (!idle_is_blanked()) {
-        ESP_LOGI(TAG, "abort sleep: re-blanked during settle");
-        backlight_blank(false);
-        return false;
-    }
-
-    /* 2c. 按键必须全部松开再睡。ext1 是电平触发, 若某个键正被按住,
-     *     入睡瞬间就会立刻满足唤醒条件 → 反复"睡-醒"循环, 伴随每次
-     *     完整冷启动 (WiFi/蓝牙/LCD), 比不睡还费电。 */
-    if (buttons_raw_mask() != 0) {
-        ESP_LOGI(TAG, "abort sleep: key still held");
-        backlight_blank(false);
-        return false;
-    }
-
-    /* 3. 按键唤醒 —— ext1, 任一键低电平即唤醒。
-     *
-     *    ⚠️ 上拉必须重新按 RTC 域配置: 一旦 RTC_PERIPH 保持供电 (见第 4 步),
-     *    ext1 会把唤醒脚切到 RTC 功能, 而 buttons.c 里的 GPIO_PULLUP_ENABLE
-     *    配的是数字域上拉 —— 切换后失去来源, 引脚浮空。
-     *    现象: 屏幕黑着不睡 / 自己醒来 / 按键唤不醒。
-     *    rtc_gpio_pullup_en() 配的是 RTC 域, 切换后依然有效。 */
+    /* 5. 按键唤醒 —— ext1, 任一键低电平即唤醒。 */
     rtc_gpio_pulldown_dis(PIN_BTN_YES);
     rtc_gpio_pullup_en(PIN_BTN_YES);
     rtc_gpio_pulldown_dis(PIN_BTN_NO);
@@ -245,16 +234,13 @@ bool power_enter_deep_sleep(void)
     rtc_gpio_pullup_en(PIN_BTN_VOICE);
 #endif
 
-    /* 3b. 关掉会持续写外设的东西。
-     *     深睡是直接断电, 不等驱动收尾: WiFi/BT 状态机、I2S DMA 若在传输中
-     *     被切电, 轻则下次上电要重新初始化, 重则把 NVS/闪存写到一半。
-     *     这三步都是 best-effort, 失败也不阻止睡眠。 */
+    /* 6. 关掉会持续写外设的东西 (先停 mic I2S 流再停 WiFi)。 */
+    mic_set_streaming(false);
+    vTaskDelay(pdMS_TO_TICKS(20)); /* 让 I2S 收尾 */
     esp_err_t werr = esp_wifi_stop();
     if (werr != ESP_OK && werr != ESP_ERR_WIFI_NOT_INIT) {
         ESP_LOGW(TAG, "wifi stop: %s", esp_err_to_name(werr));
     }
-    mic_set_streaming(false);
-    vTaskDelay(pdMS_TO_TICKS(20)); /* 让 I2S 收尾 */
 
     /* 4. 按键唤醒 —— ext1, 任一键低电平即唤醒。
      *    用 ext1 而不是 gpio_wakeup: 后者只对 light sleep 有效。
@@ -329,10 +315,15 @@ static void power_task(void *arg)
 {
     (void)arg;
     uint32_t blank_since = 0;
+    bool ota_blocked_logged = false;
 
     for (;;) {
         bool blanked = idle_is_blanked();
         uint32_t t = now_ms();
+
+        if (!ota_client_blocks_sleep()) {
+            ota_blocked_logged = false;
+        }
 
         if (!blanked) {
             blank_since = 0;
@@ -346,6 +337,10 @@ static void power_task(void *arg)
              * 而且用户会看到"升级到一半设备黑屏"。
              */
             if (ota_client_blocks_sleep()) {
+                if (!ota_blocked_logged) {
+                    ESP_LOGI(TAG, "[SLEEP] blocked reason=OTA_ACTIVE");
+                    ota_blocked_logged = true;
+                }
                 blank_since = t; /* 重新计时, 等他升完 */
                 vTaskDelay(pdMS_TO_TICKS(POWER_POLL_MS));
                 continue;

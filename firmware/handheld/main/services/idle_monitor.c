@@ -55,6 +55,8 @@ static void sync_effective_locked(uint32_t now)
     }
     if (timeout < IDLE_TIMEOUT_MS_MIN) {
         timeout = IDLE_TIMEOUT_MS_MIN;
+    } else if (timeout > IDLE_TIMEOUT_MS_MAX) {
+        timeout = IDLE_TIMEOUT_MS_MAX;
     }
     s_idle.timeout_ms = timeout;
     if (enable != s_idle.enabled) {
@@ -103,7 +105,10 @@ void idle_set_enabled(bool enabled)
 
 bool idle_get_enabled(void)
 {
-    return s_user_enabled;
+    portENTER_CRITICAL(&s_mux);
+    bool en = s_user_enabled;
+    portEXIT_CRITICAL(&s_mux);
+    return en;
 }
 
 void idle_set_timeout_ms(uint32_t timeout_ms)
@@ -122,7 +127,10 @@ void idle_set_timeout_ms(uint32_t timeout_ms)
 
 uint32_t idle_get_timeout_ms(void)
 {
-    return s_user_timeout_ms;
+    portENTER_CRITICAL(&s_mux);
+    uint32_t ms = s_user_timeout_ms;
+    portEXIT_CRITICAL(&s_mux);
+    return ms;
 }
 
 void idle_set_eco(bool eco)
@@ -136,7 +144,10 @@ void idle_set_eco(bool eco)
 
 bool idle_get_eco(void)
 {
-    return s_eco;
+    portENTER_CRITICAL(&s_mux);
+    bool eco = s_eco;
+    portEXIT_CRITICAL(&s_mux);
+    return eco;
 }
 
 bool idle_is_blanked(void)
@@ -150,46 +161,64 @@ bool idle_is_blanked(void)
 static void idle_task(void *arg)
 {
     (void)arg;
+    bool was_ota = false;
+    ESP_LOGI(TAG, "[SLEEP] ota_active=0");
+
     for (;;) {
+        const bool ota_active = ota_client_blocks_sleep();
         bool wake = false;
         bool blank = false;
         bool changed = false;
+        bool log_ota_enter = false;
+        bool log_ota_exit = false;
+
+        uint32_t eff_timeout_ms = 0;
 
         portENTER_CRITICAL(&s_mux);
         uint32_t now = now_ms();
-        if (s_wake_pending) {
-            s_wake_pending = false;
-            wake = true;
-        }
-        if (vk_idle_tick(&s_idle, now)) {
-            changed = true;
-        }
-        blank = s_idle.blanked;
-        portEXIT_CRITICAL(&s_mux);
 
         /*
-         * OTA 期间强制不息屏。
-         *
-         * 两个原因:
-         *   1. 息屏是深睡的前置条件 —— 不息屏就永远不会走到"息屏满 15s 进睡"；
-         *      这是比 sleep_manager 那一层更早的闸门, 双保险。
-         *   2. 用户要能看到 "OTA 42%" 的进度。黑屏升级会让人以为设备死了。
-         *
-         * 用 blocks_sleep() 而不是 is_active(): 后者在"web 还在准备、START 尚未到达"
-         * 的空窗里是 false, 那段时间照样会黑屏。
+         * OTA 状态转换检测:
+         *   · 普通 → OTA: 保持亮屏(若曾息屏或待唤醒则唤醒一次), 暂停后续息屏计时;
+         *   · OTA 持续期: 不再每 50ms 调 idle_note_activity(), 仅保持不息屏;
+         *   · OTA → 普通: 仅在退出瞬间重置一次空闲计时起点, 避免旧的 last_activity_ms
+         *                 在同一轮循环中立即触发息屏, 让用户获得完整的正常等待时间。
          */
-        if (ota_client_blocks_sleep()) {
-            if (blank) {
-                blank = false;
-                /* 把内部状态也拉回来, 否则每轮都会走一次"从 true 到 false" */
-                portENTER_CRITICAL(&s_mux);
+        if (ota_active && !was_ota) {
+            log_ota_enter = true;
+            vk_idle_activity(&s_idle, now);
+        } else if (!ota_active && was_ota) {
+            log_ota_exit = true;
+            vk_idle_activity(&s_idle, now);
+        }
+
+        if (ota_active) {
+            if (s_idle.blanked || s_wake_pending) {
                 s_idle.blanked = false;
-                portEXIT_CRITICAL(&s_mux);
+                s_wake_pending = false;
+                wake = true;
+            }
+        } else {
+            if (s_wake_pending) {
+                s_wake_pending = false;
+                wake = true;
+            }
+            if (vk_idle_tick(&s_idle, now)) {
                 changed = true;
             }
-            /* 屏幕保持点亮: 重置息屏计时, 让 OTA 结束后重新走完整超时。
-             * idle_note_activity() 是现有对外接口, 内部会刷新 last_active。 */
-            idle_note_activity();
+        }
+        blank = s_idle.blanked;
+        eff_timeout_ms = s_idle.timeout_ms;
+        portEXIT_CRITICAL(&s_mux);
+
+        was_ota = ota_active;
+
+        if (log_ota_enter) {
+            ESP_LOGI(TAG, "[SLEEP] ota_active=1");
+            ESP_LOGI(TAG, "[SLEEP] blocked reason=OTA_ACTIVE");
+        }
+        if (log_ota_exit) {
+            ESP_LOGI(TAG, "[SLEEP] ota_active=0, resume normal idle");
         }
 
         /* 两个事件可能同时发生, 用独立 if 而不是 else-if, 否则会丢状态。
@@ -200,7 +229,7 @@ static void idle_task(void *arg)
         }
         if (changed) {
             ESP_LOGI(TAG, "blank=%d (timeout %u ms)", (int)blank,
-                     (unsigned)idle_get_timeout_ms());
+                     (unsigned)eff_timeout_ms);
             ui_task_set_blanked(blank);
         }
 

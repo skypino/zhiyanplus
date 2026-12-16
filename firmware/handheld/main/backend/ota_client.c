@@ -36,33 +36,30 @@
  *  变量                 ★写入者                            读取者                 保护
  *  名字                 （唯一）                             （可有多个）
  *  ---------------------------------------------------------------------------
- *  s_active           回调(BEGIN/ABORT) + 任务(begin/end/reset)   app/idle/power  volatile
- *  s_state            回调(只允许 IDLE→RECEIVING 这一条单向边)      回调/app        volatile
- *                     任务(begin→RECEIVING, verify→VERIFYING,
- *                     收尾→DONE, reset→IDLE)
- *  s_handle           任务（begin/write/end/abort 全部在此）        回调(BEGIN 幂等) volatile
+ *  s_active           回调(BEGIN) + 任务(begin/reset/verify/done)  app/idle/power  s_state_mux
+ *  s_state            回调(IDLE→RECEIVING) + 任务(写/校验/收尾/复位)   回调/app/任务   s_state_mux
+ *  s_handle           任务（begin/write/end/abort 全部在此）        回调(判擦除)    volatile
  *  s_part             任务                                       任务            —
- *  s_begin            任务(ota_begin) + 回调（BEGIN 即时快照，仅用于    回调/任务       字段级容忍
- *                     BUSY/幂等回复与收尾参数）
- *  s_received         任务                                        tasks/progress  s_lock
- *  s_total            回调(BEGIN) + 任务(begin)                  progress/回调   —
- *  s_cur_block        任务（写成功后 +1，且只在写成功后 +1）        回调(判旧块)     volatile
- *  s_fill_slot        回调                                       —               —
+ *  s_begin            回调(BEGIN) + 任务(begin/reset)             回调/任务       s_state_mux
+ *  s_received         任务                                        tasks/progress  s_state_mux
+ *  s_total            回调(BEGIN) + 任务(begin/reset)             progress/回调   s_state_mux
+ *  s_cur_block        任务（写成功后 +1，且只在写成功后 +1）        回调(判旧块)     s_state_mux
+ *  s_fill_slot        回调（与任务复位互斥）                        —               s_state_mux
  *  s_filled           回调                                       —               —
  *  s_cur_index        回调                                       —               —
  *  s_fill_block       回调                                       —               —
- *  s_slot[]           回调写 fill_slot / 任务读 ready_slot（不同槽） 双方           无需锁*
+ *  s_slot[]           回调写 fill_slot / 任务读 ready_slot（不同槽） 双方           s_state_mux 屏障
  *  s_slot_len[]       同上                                       同上            同上
  *  s_slot_block[]     同上                                       同上            同上
  *  s_slot_crc[]       同上                                       同上            同上
- *  s_ready_slot       回调置 / 任务取置-1                          双方            volatile
- *  s_begin_pending    回调置 / 任务清+执行                         任务            volatile
- *  s_abort_pending    回调 + tick + END 置 / 任务清+执行            任务            volatile
- *  s_begin_req        回调置 / 任务读快照                         任务            volatile
- *  s_gen              回调(BEGIN 即时) + 任务(ota_begin)          回调/ACK        —
- *  s_rebegin_valid    回调置 / 任务清+执行                         任务            volatile
- *  s_end_requested    回调(END) 置 / 任务清                       任务            s_lock
- *  s_sem / s_lock     —                                           —              FreeRTOS
+ *  s_ready_slot       回调置 / 任务仅在>=0时取置-1                  双方            s_state_mux
+ *  s_begin_pending    回调置 / 任务清+执行                         任务            s_state_mux
+ *  s_abort_pending    回调 + tick 置 / 任务清+执行                 任务            s_state_mux
+ *  s_begin_req        回调置 / 任务读快照                         任务            s_state_mux
+ *  s_gen              回调(BEGIN) + 任务(rebegin/ota_begin)       回调/ACK        s_state_mux
+ *  s_rebegin_valid    回调置 / 任务清+执行                         任务            s_state_mux
+ *  s_end_requested    回调(END) 置 / 任务清                       任务            s_state_mux
+ *  s_sem / s_state_mux —                                         —              FreeRTOS
  *
  *  *"无需锁"的依据: 交接之后 s_fill_slot 立刻切到另一个槽，所以
  *   "任务正在读的槽" 与 "回调正在写的槽" 永远不是同一个下标；
@@ -87,6 +84,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -110,23 +108,14 @@ typedef enum {
 } ota_state_t;
 
 /*
- * 跨核可见的"正在升级"标志。
+ * 跨核可见的"正在升级"标志与状态自旋锁。
  *
- * 为什么单独一个 volatile bool 而不是直接读 s_state:
- *   写它的在 **Core0** (WiFi 回调), 读它的在 **Core1** (power_task 判睡、
- *   idle_monitor 判息屏)。两个核有各自的 cache, 普通 static 变量写完之后
- *   另一个核可能长时间读到旧值 —— 表现就是"明明在升级, 却还是睡了"。
- *   volatile 保证每次都从内存读。
+ * 写它的在 Core0 (WiFi 回调) 和 ota_wr 任务, 读它的在 Core0 (app_core)
+ * 与 Core1 (power_task 判睡、idle_monitor 判息屏)。
+ * 使用 portMUX 短临界区保证双核之间的内存可见性与状态切换原子性。
  */
+static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_active;
-/*
- * 宽限截止时间 (ms)。
- * 覆盖"用户点了开始 → web 算 CRC32 → START 发到手持端"这段空窗:
- * 这期间手持端还没收到 OTA_BEGIN, 但它绝不能在此时睡过去。
- * 任何 OTA 包到达都会把窗口往后推。
- */
-static volatile uint32_t s_guard_until;
-#define OTA_GUARD_MS 120000u /* 2 分钟: 足够覆盖准备 + 一次中断重试 */
 
 /* ---- 共享状态 (回调与任务都会读写, 见文件头的所有权表) ---- */
 /* 跨任务可见: ota_wr 任务写, ESP-NOW 回调与 app 主循环读 */
@@ -172,9 +161,7 @@ static vk_ota_begin_t s_rebegin;
 static SemaphoreHandle_t s_sem;
 static StaticSemaphore_t s_sem_buf;
 
-static SemaphoreHandle_t s_lock;
-static StaticSemaphore_t s_lock_buf;
-
+static bool s_idle_reported; /* 跨会话复位于 ota_reset_session_locked() */
 static TaskHandle_t s_task;
 /* 唯一被允许调用 flash API 的任务句柄（在 ota_task 入口设置）。 */
 static volatile TaskHandle_t s_flash_ctx;
@@ -185,7 +172,7 @@ static volatile bool s_inited;
 
 static uint32_t now_ms(void)
 {
-    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    return (uint32_t)(esp_timer_get_time() / 1000ULL);
 }
 
 /* ---------------------------------------------------------- flash 作用域守护 */
@@ -211,13 +198,13 @@ static void flash_exit(void)
 
 /* ------------------------------------------------------------------ ACK */
 
-static void send_ack(uint16_t block, uint8_t status)
+static void send_ack_with_gen(uint16_t block, uint8_t status, uint16_t gen)
 {
     vk_ota_ack_t_pkt ack = {
         .block = block,
         .status = status,
         .progress = ota_client_progress(),
-        .gen = s_gen,
+        .gen = gen,
     };
     /*
      * ACK 走**异步通道**, 不能直接 radio_send:
@@ -235,13 +222,21 @@ static void send_ack(uint16_t block, uint8_t status)
     (void)radio_send_async_chan(RADIO_ASYNC_OTA_ACK, VK_PKT_OTA_ACK, &ack, sizeof(ack));
 }
 
+static void send_ack(uint16_t block, uint8_t status)
+{
+    portENTER_CRITICAL(&s_state_mux);
+    uint16_t gen = s_gen;
+    portEXIT_CRITICAL(&s_state_mux);
+    send_ack_with_gen(block, status, gen);
+}
+
 static void send_info(const vk_ota_info_t *info)
 {
     /* INFO 是状态快照: 走合并通道, 旧的会被新的覆盖, 不可能挤掉块 ACK。 */
     (void)radio_send_async_chan(RADIO_ASYNC_INFO, VK_PKT_OTA_INFO, info, sizeof(*info));
 }
 
-uint8_t ota_client_progress(void)
+static uint8_t ota_progress_locked(void)
 {
     if (s_state == OTA_DONE) {
         return 100;
@@ -253,24 +248,25 @@ uint8_t ota_client_progress(void)
     return (uint8_t)(p > 100u ? 100u : p);
 }
 
+uint8_t ota_client_progress(void)
+{
+    portENTER_CRITICAL(&s_state_mux);
+    uint8_t p = ota_progress_locked();
+    portEXIT_CRITICAL(&s_state_mux);
+    return p;
+}
+
 bool ota_client_is_active(void)
 {
-    return s_active;
+    portENTER_CRITICAL(&s_state_mux);
+    bool active = s_active;
+    portEXIT_CRITICAL(&s_state_mux);
+    return active;
 }
 
 bool ota_client_blocks_sleep(void)
 {
-    if (s_active) {
-        return true;
-    }
-    /* 宽限窗口内也不许睡: 可能马上就有 OTA 包进来 */
-    return (int32_t)(s_guard_until - now_ms()) > 0;
-}
-
-/* 任何 OTA 包到达时刷新宽限窗口 */
-static void ota_touch_guard(void)
-{
-    s_guard_until = now_ms() + OTA_GUARD_MS;
+    return ota_client_is_active();
 }
 
 /* ---------------------------------------------------------------- 生命周期 */
@@ -285,6 +281,41 @@ static void ota_touch_guard(void)
  *   · s_rebegin_valid / s_rebegin —— 同上, 且丢失它会导致第二次升级 BEGIN 超时
  *     （见 s_rebegin 处的注释）。
  */
+/*
+ * 必须在已持有 s_state_mux 且 s_handle == 0 时调用。
+ * next_req == NULL: 彻底复位至 OTA_IDLE / s_active=false;
+ * next_req != NULL: 原子切入新一轮 OTA_RECEIVING / s_active=true (用于 REBEGIN 无缝衔接)。
+ */
+static void ota_reset_session_locked(const vk_ota_begin_t *next_req)
+{
+    s_part = NULL;
+    s_received = 0;
+    s_cur_block = 0;
+    s_filled = 0;
+    s_cur_index = 0;
+    s_fill_block = 0;
+    s_fill_slot = 0;
+    s_ready_slot = -1;
+    s_end_requested = false;
+    s_idle_reported = false;
+    if (next_req == NULL) {
+        s_state = OTA_IDLE;
+        s_active = false;
+        s_total = 0;
+        s_begin_pending = false;
+        memset(&s_begin, 0, sizeof(s_begin));
+    } else {
+        s_state = OTA_RECEIVING;
+        s_active = true;
+        s_begin = *next_req;
+        s_gen = next_req->gen;
+        s_total = next_req->total_size;
+        s_last_pkt_ms = now_ms();
+        s_begin_req = *next_req;
+        s_begin_pending = true;
+    }
+}
+
 static void ota_reset_state(void)
 {
     if (s_handle != 0) {
@@ -297,26 +328,9 @@ static void ota_reset_state(void)
             ESP_LOGE(TAG, "ota_abort skipped (wrong context) — handle leaked");
         }
     }
-    s_part = NULL;
-    s_state = OTA_IDLE;
-    s_active = false;
-    s_received = 0;
-    s_total = 0;
-    s_cur_block = 0;
-    s_filled = 0;
-    s_cur_index = 0;
-    s_fill_block = 0;
-    s_fill_slot = 0;
-    s_ready_slot = -1;
-    s_end_requested = false;
-    s_begin_pending = false;
-    /*
-     * 必须一起清掉宽限窗口。
-     * 不清的话, 升级中止后 ota_client_blocks_sleep() 还会继续返回 true 两分钟 ——
-     * 表现为"升级失败之后设备死活不睡、屏幕常亮", 白白耗电。
-     */
-    s_guard_until = 0;
-    memset(&s_begin, 0, sizeof(s_begin));
+    portENTER_CRITICAL(&s_state_mux);
+    ota_reset_session_locked(NULL);
+    portEXIT_CRITICAL(&s_state_mux);
 }
 
 /* ---------------------------------------------------------------- 写任务 */
@@ -418,10 +432,10 @@ static void process_slot(int slot)
         return;
     }
 
-    xSemaphoreTake(s_lock, portMAX_DELAY);
+    portENTER_CRITICAL(&s_state_mux);
     s_received += len;
     s_cur_block = (uint16_t)(blk + 1);
-    xSemaphoreGive(s_lock);
+    portEXIT_CRITICAL(&s_state_mux);
 
     send_ack(blk, VK_OTA_ACK_OK);
     ESP_LOGD(TAG, "blk %u ok (%lu/%lu)", blk, (unsigned long)s_received,
@@ -451,8 +465,10 @@ static void finish_session(void)
      * 就判 size mismatch。
      */
 
+    portENTER_CRITICAL(&s_state_mux);
     s_state = OTA_VERIFYING;
     s_active = true; /* 校验期间同样不能睡 */
+    portEXIT_CRITICAL(&s_state_mux);
     /*
      * 这里**不能**先回一个 BUSY。
      *
@@ -557,8 +573,10 @@ static void finish_session(void)
         return;
     }
 
+    portENTER_CRITICAL(&s_state_mux);
     s_state = OTA_DONE;
     s_active = true; /* 保持到 esp_restart(), 别在这 800 ms 里睡过去 */
+    portEXIT_CRITICAL(&s_state_mux);
     send_ack(VK_OTA_SEQ_END, VK_OTA_ACK_OK);
     ESP_LOGW(TAG, "OTA complete (%lu B) — rebooting", (unsigned long)s_received);
     radio_txq_log("ota-done");
@@ -582,115 +600,154 @@ static void ota_task(void *arg)
         /*
          * 处理顺序（不可交换）:
          *   ① ABORT  —— 释放旧 handle（唯一会碰 flash 的取消路径）
-         *   ② REBEGIN —— 上一代已释放, 立刻接着做新一代的 BEGIN
+         *   ② REBEGIN —— 上一代已释放, 原子衔接新一代的 BEGIN
          *   ③ BEGIN  —— esp_ota_begin（擦分区, 数秒）
          *   ④ 一个待写槽
          *   ⑤ END    —— 且必须确认没有待写槽
          */
+        bool do_abort = false;
+        bool aborted_with_rebegin = false;
+        vk_ota_begin_t rebegin_req = {0};
+
+        portENTER_CRITICAL(&s_state_mux);
         if (s_abort_pending) {
             s_abort_pending = false;
-            s_begin_pending = false; /* 擦除请求也一并作废 */
-            ota_reset_state();
-            ESP_LOGW(TAG, "aborted by peer");
+            s_begin_pending = false; /* 旧擦除请求也一并作废 */
+            do_abort = true;
+        }
+        portEXIT_CRITICAL(&s_state_mux);
+
+        if (do_abort) {
+            if (s_handle != 0) {
+                const esp_ota_handle_t h = s_handle;
+                s_handle = 0;
+                if (flash_enter("abort")) {
+                    esp_ota_abort(h);
+                    flash_exit();
+                } else {
+                    ESP_LOGE(TAG, "ota_abort skipped (wrong context) — handle leaked");
+                }
+            }
+            /* 在同一个临界区内决定: 若有新一代 REBEGIN 排队则保持 s_active=true
+             * 无缝衔接; 否则原子复位为 OTA_IDLE / s_active=false。 */
+            portENTER_CRITICAL(&s_state_mux);
+            if (s_rebegin_valid) {
+                rebegin_req = s_rebegin;
+                s_rebegin_valid = false;
+                ota_reset_session_locked(&rebegin_req);
+                aborted_with_rebegin = true;
+            } else {
+                ota_reset_session_locked(NULL);
+            }
+            portEXIT_CRITICAL(&s_state_mux);
+
+            if (aborted_with_rebegin) {
+                ESP_LOGW(TAG, "aborted old session, continue with REBEGIN (gen %u)",
+                         (unsigned)rebegin_req.gen);
+            } else {
+                ESP_LOGW(TAG, "aborted by peer");
+            }
             radio_txq_log("ota-abort");
         }
 
         /*
          * 暂存的新一代 BEGIN: 必须等旧 handle 真的释放了(s_handle == 0)才执行。
-         * 用独立的支路处理, 而不是把它塞进 abort 分支里 —— abort 分支会因为
-         * "没有 abort 请求"而不跑, 那样暂存的 BEGIN 就永远等不到执行者
-         * (历史故障: 第二次升级 BEGIN 5 s × 3 全超时)。
+         * 全程在单一 s_state_mux 临界区内完成快照与复位, 避免中间放锁被覆盖或
+         * s_active 出现短暂跌落。
          */
-        if (s_rebegin_valid && s_handle == 0) {
-            vk_ota_begin_t next = s_rebegin;
-            /*
-             * 必须在 ota_reset_state() **之前**快照：它会清 s_begin_pending，
-             * 之后再判 `if (!s_begin_pending)` 就是恒真 —— 那条"更新的一次 BEGIN
-             * 不要被暂存值覆盖"的守卫原本是死代码（独立审计发现）。
-             * 真发生时后果不小: 回调可能已经投递了 gen=N+1 的 BEGIN，
-             * 我们用 gen=N 去 ota_begin，之后每条 ACK 都带旧代数，
-             * 接收端判 stale 丢弃 → BEGIN 5 s × 3 全超时。
-             */
-            const bool newer = s_begin_pending;
-            const vk_ota_begin_t newer_req = s_begin_req;
-            s_rebegin_valid = false;
-            ota_reset_state(); /* 此时 s_handle == 0, 不会进 flash */
-            if (newer) {
-                /* 采用更新的那次（代数更大），暂存值作废 */
-                s_begin_req = newer_req;
-                s_begin_pending = true;
-                ESP_LOGW(TAG, "pending BEGIN (gen %u) superseded by newer gen %u",
-                         (unsigned)next.gen, (unsigned)newer_req.gen);
-            } else {
-                s_begin_req = next;
-                s_begin_pending = true;
-                ESP_LOGW(TAG, "continue with pending BEGIN (gen %u)", (unsigned)next.gen);
+        if (!aborted_with_rebegin && s_handle == 0) {
+            bool log_rebegin = false;
+            bool log_superseded = false;
+            vk_ota_begin_t prev_next = {0};
+            vk_ota_begin_t chosen = {0};
+
+            portENTER_CRITICAL(&s_state_mux);
+            if (s_rebegin_valid) {
+                prev_next = s_rebegin;
+                const bool newer = s_begin_pending;
+                const vk_ota_begin_t newer_req = (vk_ota_begin_t)s_begin_req;
+                s_rebegin_valid = false;
+                chosen = newer ? newer_req : prev_next;
+                ota_reset_session_locked(&chosen);
+                log_rebegin = true;
+                log_superseded = newer;
+            }
+            portEXIT_CRITICAL(&s_state_mux);
+
+            if (log_rebegin) {
+                if (log_superseded) {
+                    ESP_LOGW(TAG, "pending BEGIN (gen %u) superseded by newer gen %u",
+                             (unsigned)prev_next.gen, (unsigned)chosen.gen);
+                } else {
+                    ESP_LOGW(TAG, "continue with pending BEGIN (gen %u)", (unsigned)chosen.gen);
+                }
             }
         }
 
+        bool run_begin = false;
+        vk_ota_begin_t req = {0};
+        portENTER_CRITICAL(&s_state_mux);
         if (s_begin_pending) {
             s_begin_pending = false;
+            req = (vk_ota_begin_t)s_begin_req;
+            s_active = true;
+            s_state = OTA_RECEIVING;
+            run_begin = true;
+        }
+        portEXIT_CRITICAL(&s_state_mux);
+
+        if (run_begin) {
             /*
              * 兜底: 执行 BEGIN 之前必须确认手上没有旧 handle。
-             * 正常情况下 ABORT / REBEGIN 两条支路已经把它释放了, 但回调侧
-             * 可能在极端交错下清掉 abort 请求(新会话语义上确实应该压过取消),
-             * 那样这里会带着旧 handle 直接 esp_ota_begin —— 旧 handle 泄漏,
-             * 而且两代会话会写进同一个分区。先释放, 再 begin。
              */
             if (s_handle != 0) {
                 ESP_LOGW(TAG, "stale handle before BEGIN — releasing first");
-                ota_reset_state();
-            }
-            /* s_begin_req 是 volatile, esp_ota_begin 要普通指针: 先快照 */
-            vk_ota_begin_t req = s_begin_req;
-            if (ota_begin(&req)) {
-                send_ack(VK_OTA_SEQ_BEGIN, VK_OTA_ACK_OK);
-            } else {
-                /* 失败只回一次 FAIL, 不要先 OK 后 FAIL (双 ACK 会让接收端误判) */
-                s_active = false;
-                s_state = OTA_IDLE;
+                const esp_ota_handle_t h = s_handle;
                 s_handle = 0;
-                s_part = NULL;
-                s_guard_until = 0; /* 失败就放开: 否则白白 2 分钟不睡 */
-                send_ack(VK_OTA_SEQ_BEGIN, VK_OTA_ACK_FAIL);
+                if (flash_enter("abort")) {
+                    esp_ota_abort(h);
+                    flash_exit();
+                }
+                portENTER_CRITICAL(&s_state_mux);
+                ota_reset_session_locked(&req);
+                s_begin_pending = false; /* 已即将执行本轮 BEGIN */
+                portEXIT_CRITICAL(&s_state_mux);
+            }
+            if (ota_begin(&req)) {
+                portENTER_CRITICAL(&s_state_mux);
+                const bool aborted_during_erase = s_abort_pending;
+                portEXIT_CRITICAL(&s_state_mux);
+                if (!aborted_during_erase) {
+                    send_ack_with_gen(VK_OTA_SEQ_BEGIN, VK_OTA_ACK_OK, req.gen);
+                }
+            } else {
+                /* 失败只回一次 FAIL, 并彻底复位状态释放 s_active */
+                ota_reset_state();
+                send_ack_with_gen(VK_OTA_SEQ_BEGIN, VK_OTA_ACK_FAIL, req.gen);
             }
         }
 
+        portENTER_CRITICAL(&s_state_mux);
         const int slot = s_ready_slot;
-        s_ready_slot = -1;
+        if (slot >= 0) {
+            s_ready_slot = -1;
+        }
+        const bool active = (s_state == OTA_RECEIVING);
+        portEXIT_CRITICAL(&s_state_mux);
 
-        if (slot >= 0 && slot < OTA_SLOTS) {
-            xSemaphoreTake(s_lock, portMAX_DELAY);
-            const bool active = (s_state == OTA_RECEIVING);
-            xSemaphoreGive(s_lock);
-
-            if (active) {
-                process_slot(slot);
-            }
+        if (slot >= 0 && slot < OTA_SLOTS && active) {
+            process_slot(slot);
         }
 
         /*
          * 收尾请求只在"没有待处理块"时执行。
-         *
-         * 只看 s_end_requested 是不够的: END 与最后一块往往前后脚到达,
-         * 上面这次循环可能先读到 slot = -1(BUSY/交接还没发生), 于是刚收到
-         * 的 END 抢在最后一块写入之前跑了 finish_session —— 现象是
-         * "size mismatch: got N-4096 want N", 一次完美的传输被判失败。
-         * 因此这里重新读一次 s_ready_slot, 有块就先让块落盘。
-         *
-         * 剩下的窗口（读完 s_ready_slot 与进入 finish_session 之间又有一次
-         * 交接）为什么不需要更强的同步: 接收端只有在**拿到最后一块的 ACK**
-         * 之后才会发 END, 所以 END 到达时仍处于 ready 状态的槽只可能是
-         * 同一块的重传副本(它的 ACK 丢了)。这种副本即使被跳过也不会丢数据,
-         * 而 process_slot 的 blk 守卫本来也会把它判成"已写过, 只补 ACK"。
-         * 真正的遗漏只可能来自协议层(END 早于块 ACK), 那属于接收端问题。
          */
-        xSemaphoreTake(s_lock, portMAX_DELAY);
+        portENTER_CRITICAL(&s_state_mux);
         const bool do_finish = s_end_requested && s_state == OTA_RECEIVING && s_ready_slot < 0;
         if (do_finish) {
             s_end_requested = false;
         }
-        xSemaphoreGive(s_lock);
+        portEXIT_CRITICAL(&s_state_mux);
 
         if (do_finish) {
             finish_session();
@@ -767,21 +824,15 @@ static bool ota_begin(const vk_ota_begin_t *b)
         s_part = NULL;
         return false;
     }
+    portENTER_CRITICAL(&s_state_mux);
     s_handle = h;
-
     s_begin = *b;
+    s_gen = b->gen;
     s_total = b->total_size;
-    s_received = 0;
-    s_cur_block = 0;
-    s_filled = 0;
-    s_cur_index = 0;
-    s_fill_block = 0;
-    s_fill_slot = 0;
-    s_ready_slot = -1;
-    s_end_requested = false;
     s_last_pkt_ms = now_ms();
     s_state = OTA_RECEIVING;
-    s_active = true; /* 从这一刻起禁止深睡/息屏 */
+    s_active = true; /* 保持禁止深睡/息屏 */
+    portEXIT_CRITICAL(&s_state_mux);
 
     ESP_LOGI(TAG, "begin: %lu B, blk %u, crc32 0x%08lx -> %s",
              (unsigned long)b->total_size, b->block_size,
@@ -793,7 +844,21 @@ static bool ota_begin(const vk_ota_begin_t *b)
 /* 回调里只做这个: 攒包, 满了交槽。不做 CRC、不碰 flash。 */
 static void ota_data(const vk_ota_data_t *d)
 {
-    if (s_state != OTA_RECEIVING) {
+    portENTER_CRITICAL(&s_state_mux);
+    const ota_state_t st = s_state;
+    const esp_ota_handle_t h = s_handle;
+    const uint16_t cur_blk = s_cur_block;
+    const uint16_t gen = s_gen;
+    portEXIT_CRITICAL(&s_state_mux);
+
+    if (st != OTA_RECEIVING) {
+        return;
+    }
+    /* 分区还在擦除 (s_handle == 0) 时不写缓冲槽, 避免与擦除前置复位交错 */
+    if (h == 0) {
+        if (d->last) {
+            send_ack_with_gen(d->block, VK_OTA_ACK_BUSY, gen);
+        }
         return;
     }
     if (d->len == 0 || d->len > VK_OTA_DATA_MAX) {
@@ -801,21 +866,18 @@ static void ota_data(const vk_ota_data_t *d)
     }
 
     /* 已完成块的重传: 补 ACK, 免得接收端一直重试到耗尽 */
-    if (d->block < s_cur_block) {
+    if (d->block < cur_blk) {
         if (d->last) {
-            send_ack(d->block, VK_OTA_ACK_OK);
+            send_ack_with_gen(d->block, VK_OTA_ACK_OK, gen);
         }
         return;
     }
-    if (d->block > s_cur_block) {
+    if (d->block > cur_blk) {
         return; /* 未来块: 等当前块收完 */
     }
 
     /*
      * index == 0 表示"这块从头开始" —— 新块或重传。
-     * 必须在这里重置: 之前只在写成功后才清 s_cur_index, 一旦块内丢了某个包,
-     * s_cur_index 就永久卡住, 而重传是从 index=0 开始的, 于是全被判为乱序丢弃,
-     * 3 次重试必然失败 —— 这就是"首次丢包即整次升级失败"的根因。
      */
     if (d->index == 0) {
         s_filled = 0;
@@ -836,28 +898,43 @@ static void ota_data(const vk_ota_data_t *d)
     memcpy(&s_slot[s_fill_slot][s_filled], d->data, d->len);
     s_filled += d->len;
     s_cur_index++;
+
+    portENTER_CRITICAL(&s_state_mux);
     s_last_pkt_ms = now_ms();
+    portEXIT_CRITICAL(&s_state_mux);
 
     if (!d->last) {
         return;
     }
 
-    /* 一块收齐: 交给写任务 */
-    if (s_ready_slot >= 0 || s_fill_slot == s_ready_slot) {
-        /* 任务还没处理完上一块: 告诉接收端稍后再试 */
-        send_ack(d->block, VK_OTA_ACK_BUSY);
-        s_filled = 0;
-        s_cur_index = 0;
-        return;
+    /* 一块收齐: 在 s_state_mux 内检查状态并原子交接给写任务 */
+    bool busy = false;
+    bool inactive = false;
+    portENTER_CRITICAL(&s_state_mux);
+    if (s_state != OTA_RECEIVING) {
+        inactive = true;
+    } else if (s_ready_slot >= 0) {
+        busy = true;
+    } else {
+        s_slot_len[s_fill_slot] = s_filled;
+        s_slot_block[s_fill_slot] = d->block;
+        s_slot_crc[s_fill_slot] = d->block_crc;
+        s_ready_slot = s_fill_slot;
+        s_fill_slot = (s_fill_slot + 1) % OTA_SLOTS;
     }
+    portEXIT_CRITICAL(&s_state_mux);
 
-    s_slot_len[s_fill_slot] = s_filled;
-    s_slot_block[s_fill_slot] = d->block;
-    s_slot_crc[s_fill_slot] = d->block_crc;
-    s_ready_slot = s_fill_slot;
-    s_fill_slot = (s_fill_slot + 1) % OTA_SLOTS;
     s_filled = 0;
     s_cur_index = 0;
+
+    if (inactive) {
+        return;
+    }
+    if (busy) {
+        /* 任务还没处理完上一块: 告诉接收端稍后再试 */
+        send_ack_with_gen(d->block, VK_OTA_ACK_BUSY, gen);
+        return;
+    }
 
     xSemaphoreGive(s_sem);
 }
@@ -870,15 +947,10 @@ void ota_client_init(void)
         return;
     }
     s_sem = xSemaphoreCreateBinaryStatic(&s_sem_buf);
-    s_lock = xSemaphoreCreateMutexStatic(&s_lock_buf);
 
     /*
      * 顺序很关键: 先复位（此时 s_handle == 0, 不会进 flash, 也不用 flash_ctx），
      * 再建任务, 最后才置 s_inited 放行收包。
-     * 反过来（建任务 → 复位）会给主任务和 ota_wr 任务留下一个**同时**碰
-     * handle/flash 的窗口: 回调可能在两者之间投递 BEGIN 并已经让任务跑
-     * esp_ota_begin, 主任务这边同时在 abort。那正是"ABORT 与 BEGIN 并发进
-     * flash"的唯一真实路径, 现在被顺序 + flash_enter 双重挡住。
      */
     s_flash_ctx = NULL;
     s_flash_busy = false;
@@ -886,27 +958,17 @@ void ota_client_init(void)
     s_rebegin_valid = false;
     ota_reset_state();
 
-    /*
-     * 栈 6144 (不是 4096)。
-     *
-     * 这个任务要调用 esp_ota_begin / esp_ota_write / esp_ota_end,
-     * 其中 esp_ota_end 内部会跑 esp_image_verify 解析镜像头与段表,
-     * 栈需求比"只做 memcpy"大得多。4096 属于贴着上限跑,
-     * 一旦某个版本 IDF 内部多用几百字节就是栈溢出 panic ——
-     * 表现正好是"升级到一半设备重启、连接断开"。
-     */
     if (xTaskCreate(ota_task, "ota_wr", 6144, NULL, 4, &s_task) != pdPASS) {
         ESP_LOGE(TAG, "ota_wr task create failed — OTA unavailable");
         s_task = NULL;
         return;
     }
+    s_flash_ctx = s_task;
     s_inited = true;
 }
 
 bool ota_client_on_packet(uint8_t type, const uint8_t *payload, uint8_t len)
 {
-    ota_touch_guard(); /* 收到任何 OTA 包 → 2 分钟内不许睡 */
-
     /* init 未完成 / 任务没建好时不能往下走:
      * ota_data 会 xSemaphoreGive(s_sem) 而 s_sem 可能是 NULL。 */
     if (s_sem == NULL || !s_inited) {
@@ -932,82 +994,71 @@ bool ota_client_on_packet(uint8_t type, const uint8_t *payload, uint8_t len)
         memcpy(&b_storage, payload, len < sizeof(b_storage) ? (size_t)len : sizeof(b_storage));
         const vk_ota_begin_t *b = &b_storage;
 
-        /*
-         * 会话代数变了 = 接收端开了一代新会话。
-         * 手上如果还抱着上一代的 handle (典型: 上一轮 END/ABORT 丢包),
-         * 必须先 abort 再重新 begin —— 否则新会话只能一路 BUSY 到超时。
-         * esp_ota_abort 会碰 flash, 只能在 ota_wr 任务里做, 所以这里只排队。
-         */
-        if (s_state != OTA_IDLE && b->gen != 0 && s_gen != 0 && b->gen != s_gen) {
-            ESP_LOGW(TAG, "new session gen %u (was %u) — abort old handle first",
-                     (unsigned)b->gen, (unsigned)s_gen);
+        /* 参数合法性前置检查: 非法 OTA_BEGIN 既不得打断现有会话也不得置起 s_active */
+        if (b->block_size == 0 || b->block_size > VK_OTA_BLOCK_MAX || b->total_size == 0) {
+            ESP_LOGE(TAG, "bad OTA_BEGIN params: total=%lu blk=%u",
+                     (unsigned long)b->total_size, b->block_size);
+            send_ack_with_gen(VK_OTA_SEQ_BEGIN, VK_OTA_ACK_FAIL, b->gen);
+            return true;
+        }
+
+        enum {
+            BEGIN_ACT_START = 0,
+            BEGIN_ACT_REBEGIN,
+            BEGIN_ACT_IDEMP_OK,
+            BEGIN_ACT_BUSY,
+        } act;
+
+        portENTER_CRITICAL(&s_state_mux);
+        const ota_state_t st = s_state;
+        const uint16_t cur_gen = s_gen;
+        const bool same_params =
+            (b->total_size == s_begin.total_size && b->crc32 == s_begin.crc32 &&
+             b->block_size == s_begin.block_size && b->version == s_begin.version &&
+             (b->gen == 0 || cur_gen == 0 || b->gen == cur_gen));
+        const bool has_handle = (s_handle != 0);
+
+        if (st != OTA_IDLE && b->gen != 0 && cur_gen != 0 && b->gen != cur_gen) {
             s_rebegin = *b;
             s_rebegin_valid = true;
             s_abort_pending = true;
+            act = BEGIN_ACT_REBEGIN;
+        } else if (st != OTA_IDLE) {
+            act = (same_params && st == OTA_RECEIVING && has_handle)
+                      ? BEGIN_ACT_IDEMP_OK
+                      : BEGIN_ACT_BUSY;
+        } else {
+            /* 先置 s_active, 再投递擦除任务 */
+            ota_reset_session_locked(b);
+            s_rebegin = *b;
+            s_rebegin_valid = false;
+            s_abort_pending = false;
+            act = BEGIN_ACT_START;
+        }
+        portEXIT_CRITICAL(&s_state_mux);
+
+        switch (act) {
+        case BEGIN_ACT_REBEGIN:
+            ESP_LOGW(TAG, "new session gen %u (was %u) — abort old handle first",
+                     (unsigned)b->gen, (unsigned)cur_gen);
+            xSemaphoreGive(s_sem);
+            return true;
+        case BEGIN_ACT_IDEMP_OK:
+            ESP_LOGI(TAG, "BEGIN resend — reply OK (idempotent)");
+            send_ack_with_gen(VK_OTA_SEQ_BEGIN, VK_OTA_ACK_OK, cur_gen);
+            return true;
+        case BEGIN_ACT_BUSY:
+            if (same_params && st == OTA_RECEIVING) {
+                ESP_LOGW(TAG, "BEGIN resend while erasing — reply BUSY");
+            } else {
+                ESP_LOGW(TAG, "BEGIN ignored in state %d", (int)st);
+            }
+            send_ack_with_gen(VK_OTA_SEQ_BEGIN, VK_OTA_ACK_BUSY, cur_gen);
+            return true;
+        case BEGIN_ACT_START:
             xSemaphoreGive(s_sem);
             return true;
         }
-
-        /*
-         * 幂等: 接收端没等到 ACK 会重发 BEGIN (最多 3 次)。
-         * 参数完全相同就再回一次 OK, 而不是当成"又要重开一次" ——
-         * 否则会连续擦除分区, 每次都静默数秒。
-         */
-        if (s_state != OTA_IDLE) {
-            if (b->total_size == s_begin.total_size && b->crc32 == s_begin.crc32 &&
-                b->block_size == s_begin.block_size && b->version == s_begin.version &&
-                (b->gen == 0 || s_gen == 0 || b->gen == s_gen)) {
-                /*
-                 * 幂等重发: 参数完全相同就再回一次 OK。
-                 *
-                 * 但必须等擦除真的完成 (s_handle != 0) 才能回 OK ——
-                 * 否则接收端拿到 OK 立刻开流, 而这边分区还没准备好,
-                 * 收到的 DATA 只能回 BUSY, 几轮就把重试次数耗尽。
-                 */
-                if (s_handle != 0) {
-                    ESP_LOGI(TAG, "BEGIN resend — reply OK (idempotent)");
-                    send_ack(VK_OTA_SEQ_BEGIN, VK_OTA_ACK_OK);
-                } else {
-                    ESP_LOGW(TAG, "BEGIN resend while erasing — reply BUSY");
-                    send_ack(VK_OTA_SEQ_BEGIN, VK_OTA_ACK_BUSY);
-                }
-            } else {
-                ESP_LOGW(TAG, "BEGIN ignored in state %d", (int)s_state);
-                send_ack(VK_OTA_SEQ_BEGIN, VK_OTA_ACK_BUSY);
-            }
-            return true;
-        }
-
-        /*
-         * 先置 s_active, 再投递擦除任务。
-         * 顺序不能反: 擦除的几秒里, app_core 的链路判定必须已经能看到"在升级",
-         * 否则会回落到 1600 ms 超时并恢复 pair_req。
-         */
-        s_active = true;
-        s_state = OTA_RECEIVING;
-        s_begin = *b;
-        s_gen = b->gen;
-        s_total = b->total_size;
-        s_received = 0;
-        s_cur_block = 0;
-        s_filled = 0;
-        s_cur_index = 0;
-        s_fill_block = 0;
-        s_fill_slot = 0;
-        s_ready_slot = -1;
-        s_end_requested = false;
-        s_last_pkt_ms = now_ms();
-        /* 新会话开始时不存在"上一代暂存 BEGIN"; 清掉避免串代。
-         * 同时也把这份参数写进 s_rebegin: 万一 ota_wr 任务此刻正读到
-         * s_rebegin_valid == true 的旧值, 它拷到的是同一份最新参数,
-         * 两个邮箱内容一致 → 任何交错都不会丢参数/串代。 */
-        s_rebegin = *b;
-        s_rebegin_valid = false;
-        s_abort_pending = false;
-
-        s_begin_req = *b;
-        s_begin_pending = true;
-        xSemaphoreGive(s_sem);
         return true;
     }
 
@@ -1019,43 +1070,56 @@ bool ota_client_on_packet(uint8_t type, const uint8_t *payload, uint8_t len)
         ota_data((const vk_ota_data_t *)payload);
         return true;
 
-    case VK_PKT_OTA_END:
-        if (s_state == OTA_RECEIVING) {
+    case VK_PKT_OTA_END: {
+        portENTER_CRITICAL(&s_state_mux);
+        const ota_state_t st = s_state;
+        const uint16_t gen = s_gen;
+        if (st == OTA_RECEIVING) {
             s_end_requested = true;
+        }
+        portEXIT_CRITICAL(&s_state_mux);
+
+        if (st == OTA_RECEIVING) {
             xSemaphoreGive(s_sem); /* 唤醒任务去收尾 */
-        } else if (s_state == OTA_VERIFYING) {
-            /*
-             * 正在跑 esp_ota_end / CRC32，本来就还没结论。
-             * 这里**不能回 FAIL**: 接收端在 INFO 复核看到 VERIFYING 后会重发 END,
-             * 收到 FAIL 就直接中止了。保持沉默 —— finish_session 结束时
-             * 会主动发一次真正的 ACK，接收端那侧在继续等。
-             */
+        } else if (st == OTA_VERIFYING) {
             ESP_LOGI(TAG, "END while verifying — ACK will follow");
+        } else if (st == OTA_DONE) {
+            send_ack_with_gen(VK_OTA_SEQ_END, VK_OTA_ACK_OK, gen);
         } else {
-            send_ack(VK_OTA_SEQ_END, VK_OTA_ACK_FAIL);
+            send_ack_with_gen(VK_OTA_SEQ_END, VK_OTA_ACK_FAIL, gen);
         }
         return true;
+    }
 
-    case VK_PKT_OTA_ABORT:
-        /*
-         * 不在回调里直接 ota_reset_state():
-         * 它会 esp_ota_abort(), 而擦写 flash 要几十毫秒到更久,
-         * 在 ESP-NOW 接收回调里做会把 WiFi 任务卡住。交给 ota_wr 任务。
-         */
-        ESP_LOGW(TAG, "abort by peer (deferred)");
-        s_abort_pending = true;
-        xSemaphoreGive(s_sem);
+    case VK_PKT_OTA_ABORT: {
+        bool need_wake = false;
+        portENTER_CRITICAL(&s_state_mux);
+        if (s_state != OTA_IDLE || s_active || s_handle != 0 ||
+            s_begin_pending || s_rebegin_valid) {
+            s_abort_pending = true;
+            need_wake = true;
+        }
+        portEXIT_CRITICAL(&s_state_mux);
+
+        if (need_wake) {
+            ESP_LOGW(TAG, "abort by peer (deferred)");
+            xSemaphoreGive(s_sem);
+        } else {
+            ESP_LOGD(TAG, "abort ignored in idle");
+        }
         return true;
+    }
 
     case VK_PKT_OTA_INFO: {
-        vk_ota_info_t info = {
-            .version = s_begin.version,
-            .total_size = s_total,
-            .state = (uint8_t)s_state,
-            .progress = ota_client_progress(),
-            .blocks_ok = (uint8_t)(s_cur_block & 0xFF),
-            .gen = s_gen,
-        };
+        vk_ota_info_t info = {0};
+        portENTER_CRITICAL(&s_state_mux);
+        info.version = s_begin.version;
+        info.total_size = s_total;
+        info.state = (uint8_t)s_state;
+        info.progress = ota_progress_locked();
+        info.blocks_ok = (uint8_t)(s_cur_block & 0xFF);
+        info.gen = s_gen;
+        portEXIT_CRITICAL(&s_state_mux);
         /* 同样在接收回调里, 走合并通道（不占用块 ACK 的队列） */
         send_info(&info);
         return true;
@@ -1068,28 +1132,40 @@ bool ota_client_on_packet(uint8_t type, const uint8_t *payload, uint8_t len)
 
 void ota_client_tick(uint32_t t)
 {
-    static bool s_idle_reported;
+    bool timed_out = false;
+    bool active_recv = false;
+    bool do_report = false;
+    uint16_t cur_blk = 0;
+    uint16_t cur_gen = 0;
 
-    if (s_state != OTA_RECEIVING) {
+    portENTER_CRITICAL(&s_state_mux);
+    if (s_state == OTA_RECEIVING) {
+        active_recv = true;
+        if ((int32_t)(t - s_last_pkt_ms) > (int32_t)OTA_IDLE_TIMEOUT_MS) {
+            s_abort_pending = true;
+            cur_blk = s_cur_block;
+            cur_gen = s_gen;
+            timed_out = true;
+            if (!s_idle_reported) {
+                s_idle_reported = true;
+                do_report = true;
+            }
+        }
+    } else {
         s_idle_reported = false;
+    }
+    portEXIT_CRITICAL(&s_state_mux);
+
+    if (!active_recv) {
         return;
     }
-    if ((t - s_last_pkt_ms) > OTA_IDLE_TIMEOUT_MS) {
-        if (!s_idle_reported) {
-            /* 只在第一次报: tick 每 20 ms 跑一次, 到 ota_wr 真正复位状态之前
-             * 这个条件会一直成立, 不做一次性抑制就会刷屏。 */
-            s_idle_reported = true;
+    if (timed_out) {
+        if (do_report) {
+            /* 仅在首次超时打日志并发一次 FAIL ACK, 避免在 flash 耗时期间每 20ms 刷屏或塞满队列 */
             ESP_LOGW(TAG, "no data for %u ms, abort", (unsigned)OTA_IDLE_TIMEOUT_MS);
             radio_txq_log("ota-idle-timeout");
+            send_ack_with_gen(cur_blk, VK_OTA_ACK_FAIL, cur_gen);
         }
-        send_ack((uint16_t)s_cur_block, VK_OTA_ACK_FAIL);
-        /*
-         * 不要在这里直接 ota_reset_state()。
-         * tick 跑在 app 任务里, 而 ota_wr 任务可能正在 esp_ota_write / esp_ota_end;
-         * 两个任务共用同一个 handle, 直接 abort 就是 use-after-free。
-         * 投递给 ota_wr, 由它串行处理。
-         */
-        s_abort_pending = true;
         if (s_sem != NULL) {
             xSemaphoreGive(s_sem);
         }

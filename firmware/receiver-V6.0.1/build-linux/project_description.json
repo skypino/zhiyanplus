@@ -1,7 +1,7 @@
 {
     "version":            "1.3",
     "project_name":       "vibe_receiver",
-    "project_version":    "v0.1.0-10-ga61b6cd-dirty",
+    "project_version":    "v0.1.0-14-gcdaaab8-dirty",
     "project_path":       "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1",
     "idf_path":           "/root/esp/esp-idf",
     "build_dir":          "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux",
@@ -1806,11 +1806,11 @@
             "type": "LIBRARY",
             "lib": "__idf_main",
             "reqs": [ "common", "esp_wifi", "nvs_flash", "esp_timer" ],
-            "priv_reqs": [ "esp_driver_gpio", "esp_driver_rmt", "esp_hw_support", "espressif__tinyusb", "espressif__led_strip" ],
+            "priv_reqs": [ "esp_driver_gpio", "esp_driver_rmt", "esp_driver_tsens", "esp_hw_support", "espressif__tinyusb", "espressif__led_strip" ],
             "managed_reqs": [],
             "managed_priv_reqs": [ "espressif__led_strip", "espressif__tinyusb" ],
             "file": "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/esp-idf/main/libmain.a",
-            "sources": [ "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/app_main.c", "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/radio.c", "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/audio_ring.c", "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/ota_relay.c", "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/status_led.c", "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/usb/usb_descriptors.c", "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/usb/vk_usb.c" ],
+            "sources": [ "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/app_main.c", "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/radio.c", "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/audio_ring.c", "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/chip_temp_monitor.c", "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/ota_relay.c", "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/status_led.c", "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/usb/usb_descriptors.c", "/mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/main/usb/vk_usb.c" ],
             "include_dirs": [ ".", "usb" ]
         },
         "mbedtls": {
@@ -3945,7 +3945,7 @@
             "source": "project_components",
             "lib": "__idf_main",
             "reqs": [ "common", "esp_wifi", "nvs_flash", "esp_timer" ],
-            "priv_reqs": [ "esp_driver_gpio", "esp_driver_rmt", "esp_hw_support", "espressif__tinyusb", "espressif__led_strip" ],
+            "priv_reqs": [ "esp_driver_gpio", "esp_driver_rmt", "esp_driver_tsens", "esp_hw_support", "espressif__tinyusb", "espressif__led_strip" ],
             "managed_reqs": [],
             "managed_priv_reqs": [ "espressif__led_strip", "espressif__tinyusb" ],
             "include_dirs": [ ".", "usb" ]

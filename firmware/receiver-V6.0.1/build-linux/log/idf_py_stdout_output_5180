@@ -1,0 +1,61 @@
+Command: ninja all
+[1/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/midi/midi_device.c.obj
+[2/49] Building C object esp-idf/common/CMakeFiles/__idf_common.dir/src/vk_hid.c.obj
+[3/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/midi/midi2_device.c.obj
+[4/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/msc/msc_device.c.obj
+[5/49] Building C object esp-idf/esp_app_format/CMakeFiles/__idf_esp_app_format.dir/esp_app_desc.c.obj
+[6/49] Building C object esp-idf/common/CMakeFiles/__idf_common.dir/src/vk_protocol.c.obj
+[7/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/mtp/mtp_device.c.obj
+[8/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/printer/printer_device.c.obj
+[9/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/vendor/vendor_device.c.obj
+[10/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/video/video_device.c.obj
+[11/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/bth/bth_device.c.obj
+[12/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/usbtmc/usbtmc_device.c.obj
+[13/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/net/ecm_rndis_device.c.obj
+[14/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/net/ncm_device.c.obj
+[15/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/dfu/dfu_device.c.obj
+[16/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/dfu/dfu_rt_device.c.obj
+[17/49] Linking C static library esp-idf/esp_app_format/libesp_app_format.a
+[18/49] Building C object esp-idf/espressif__led_strip/CMakeFiles/__idf_espressif__led_strip.dir/src/led_strip_rmt_encoder.c.obj
+[19/49] Building C object esp-idf/espressif__led_strip/CMakeFiles/__idf_espressif__led_strip.dir/src/led_strip_api.c.obj
+[20/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/hid/hid_device.c.obj
+[21/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/cdc/cdc_device.c.obj
+[22/49] Building C object esp-idf/espressif__led_strip/CMakeFiles/__idf_espressif__led_strip.dir/src/led_strip_rmt_dev.c.obj
+[23/49] Linking C static library esp-idf/common/libcommon.a
+[24/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/lib/networking/rndis_reports.c.obj
+[25/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/class/audio/audio_device.c.obj
+[26/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/portable/synopsys/dwc2/dwc2_common.c.obj
+[27/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/common/tusb_fifo.c.obj
+[28/49] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/audio_ring.c.obj
+[29/49] Building C object esp-idf/espressif__led_strip/CMakeFiles/__idf_espressif__led_strip.dir/src/led_strip_spi_dev.c.obj
+[30/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/tusb.c.obj
+[31/49] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/app_main.c.obj
+[32/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/portable/synopsys/dwc2/dcd_dwc2.c.obj
+[33/49] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/chip_temp_monitor.c.obj
+[34/49] Building C object esp-idf/espressif__tinyusb/CMakeFiles/__idf_espressif__tinyusb.dir/src/device/usbd.c.obj
+[35/49] Linking C static library esp-idf/espressif__led_strip/libespressif__led_strip.a
+[36/49] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/status_led.c.obj
+[37/49] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/radio.c.obj
+[38/49] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/usb/usb_descriptors.c.obj
+[39/49] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/ota_relay.c.obj
+[40/49] Linking C static library esp-idf/espressif__tinyusb/libespressif__tinyusb.a
+[41/49] Performing build step for 'bootloader'
+[1/1] cd /mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/bootloader && /root/.espressif/python_env/idf6.0_py3.12_env/bin/python /root/esp/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 /mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/bootloader/bootloader.bin
+Bootloader binary size 0x57e0 bytes. 0x2820 bytes (31%) free.
+[42/49] No install step for 'bootloader'
+[43/49] Completed 'bootloader'
+[44/49] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/usb/vk_usb.c.obj
+[45/49] Linking C static library esp-idf/main/libmain.a
+[46/49] Generating esp-idf/esp_system/ld/sections.ld
+NOTE: /root/esp/esp-idf/components/bt/host/nimble/Kconfig.in:1421: BT_NIMBLE_MESH_PROVISIONER: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /root/esp/esp-idf/components/fatfs/Kconfig:230: FATFS_PRINT_LLI: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /root/esp/esp-idf/components/fatfs/Kconfig:235: FATFS_PRINT_FLOAT: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+[47/49] Linking CXX executable vibe_receiver.elf
+[48/49] Generating binary image from built executable
+esptool v5.4.0
+Creating ESP32-S3 image...
+Merged 3 ELF sections.
+Successfully created ESP32-S3 image.
+Generated /mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/vibe_receiver.bin
+[49/49] cd /mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux && /root/.espressif/python_env/idf6.0_py3.12_env/bin/python /root/esp/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app /mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/partition_table/partition-table.bin /mnt/e/myproject/ESP32/zhiyan/zhiyan/firmware/receiver-V6.0.1/build-linux/vibe_receiver.bin
+vibe_receiver.bin binary size 0xca530 bytes. Smallest app partition is 0x300000 bytes. 0x235ad0 bytes (74%) free.

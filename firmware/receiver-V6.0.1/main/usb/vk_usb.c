@@ -642,14 +642,43 @@ static bool hh_linked(void)
     return vk_usb_hh_linked();
 }
 
+void vk_usb_format_time(uint32_t unix_time, char *out, size_t out_len)
+{
+    if (out == NULL || out_len == 0) {
+        return;
+    }
+    if (unix_time == 0) {
+        snprintf(out, out_len, "n/a");
+        return;
+    }
+    /* 设备侧显示用北京时间 (UTC+8)。不依赖 TZ 环境变量：直接把偏移加到
+     * 时间戳上再用 gmtime_r 分解，避免改全局时区影响其它日志。 */
+    const time_t t = (time_t)unix_time + 8 * 3600;
+    struct tm tm;
+    if (gmtime_r(&t, &tm) == NULL) {
+        snprintf(out, out_len, "%lu", (unsigned long)unix_time);
+        return;
+    }
+    if (strftime(out, out_len, "%Y-%m-%d %H:%M:%S", &tm) == 0) {
+        snprintf(out, out_len, "%lu", (unsigned long)unix_time);
+    }
+}
+
 static void cdc_print_status(void)
 {
-    /* S=linked,bat,flags,unix  e.g. S=1,87,01,1710000000 */
-    vk_usb_cdc_printf("S=%u,%u,%02X,%lu\r\n",
+    /* S=linked,bat,flags,time(北京时间 UTC+8)
+     *   linked: 1=手持端在线  0=离线
+     *   bat   : 手持端电池百分比
+     *   flags : 十六进制位图: 0x01=充电中 0x02=充电完成 0x04=语音按住
+     *   time  : 北京时间 YYYY-MM-DD HH:MM:SS (未授时输出 n/a)
+     * 例: S=1,53,00,2026-12-19 10:06:07 */
+    char ts[24];
+    vk_usb_format_time(vk_usb_unix_time(), ts, sizeof(ts));
+    vk_usb_cdc_printf("S=%u,%u,%02X,%s\r\n",
                       hh_linked() ? 1u : 0u,
                       (unsigned)s_hh_battery,
                       (unsigned)s_hh_flags,
-                      (unsigned long)vk_usb_unix_time());
+                      ts);
 }
 
 void vk_usb_cdc_printf(const char *fmt, ...)
@@ -1168,7 +1197,9 @@ static void parse_cdc_line(char *line)
             rest++;
         }
         if (*rest == '?' || *rest == 0) {
-            vk_usb_cdc_printf("T=%lu\r\n", (unsigned long)vk_usb_unix_time());
+            char ts[24];
+            vk_usb_format_time(vk_usb_unix_time(), ts, sizeof(ts));
+            vk_usb_cdc_printf("T=%s\r\n", ts);
             return;
         }
         char *end = NULL;
@@ -1176,8 +1207,10 @@ static void parse_cdc_line(char *line)
         if (end != rest && unix_time > 1000000000ul) {
             vk_usb_set_unix_time((uint32_t)unix_time);
             vk_usb_push_time();
-            vk_usb_cdc_printf("time set %lu\r\n", unix_time);
-            ESP_LOGI(TAG, "time set %lu", unix_time);
+            char ts[24];
+            vk_usb_format_time((uint32_t)unix_time, ts, sizeof(ts));
+            vk_usb_cdc_printf("time set %s\r\n", ts);
+            ESP_LOGI(TAG, "time set %s", ts);
         } else {
             vk_usb_cdc_printf("T err\r\n");
         }

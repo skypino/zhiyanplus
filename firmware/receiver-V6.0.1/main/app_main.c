@@ -145,9 +145,11 @@ static void send_pair_ack(const uint8_t mac[6])
     /* Pair ACK already carries unix_time; push a heartbeat too so a missed ACK
      * still lands the clock, and a later host T sync can refresh the same path. */
     vk_usb_push_time();
-    vk_usb_cdc_printf("paired %02X:%02X:%02X:%02X:%02X:%02X time=%lu\r\n",
+    char pair_ts[24];
+    vk_usb_format_time(ack.unix_time, pair_ts, sizeof(pair_ts));
+    vk_usb_cdc_printf("paired %02X:%02X:%02X:%02X:%02X:%02X time=%s\r\n",
                       mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-                      (unsigned long)ack.unix_time);
+                      pair_ts);
 }
 
 static void handle_pair_req(const uint8_t mac[6], const uint8_t *payload, uint8_t len)
@@ -407,3 +409,11 @@ void app_main(void)
     ESP_LOGI(TAG, "receiver ready — Zhiyan Receiver");
     vk_usb_cdc_printf("Zhiyan Receiver ready. T?/T; S?; A?; K?/K; B?/B; I?/I; E?/E; P?/P!; O/#RGB WORD.\r\n");
 }
+
+
+
+
+
+
+
+

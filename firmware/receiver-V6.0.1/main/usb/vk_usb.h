@@ -54,6 +54,9 @@ void vk_usb_cdc_tx_stats(vk_cdc_tx_stats_t *out);
 void vk_usb_cdc_write(const void *data, size_t len);
 uint32_t vk_usb_unix_time(void);
 void vk_usb_set_unix_time(uint32_t unix_time);
+/** 把 Unix 时间戳格式化为北京时间 "YYYY-MM-DD HH:MM:SS" (UTC+8, 不依赖 TZ);
+ *  unix_time == 0 (未授时) 时输出 "n/a"。 */
+void vk_usb_format_time(uint32_t unix_time, char *out, size_t out_len);
 /** 把 OTA 期间被推迟的 NVS 写（时间）落盘；会话进行中调用是安全的 no-op。 */
 void vk_usb_nvs_flush(void);
 /** Re-send last backlight duty to the paired handheld (no-op if unpaired). */

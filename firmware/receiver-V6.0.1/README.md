@@ -152,8 +152,8 @@ K? / K mm:cc,... / K!     # 快捷键查询 / 设置 / 恢复默认
 B? / B <0-255>            # 手持背光 PWM
 I? / I 0|1                # 闲置息屏
 E? / E 0|1                # 射频省电（ESP-NOW connectionless）
-T? / T<unix>              # 授时（并推给手持）
-S?                        # S=linked,bat,flags,unix
+T? / T<unix>              # 授时（并推给手持）; T? 回复 T=北京时间
+S?                        # S=linked,bat,flags,北京时间(UTC+8)
 P? / P!                   # 绑定查询 / 清绑定重配
 O #RRGGBB WORD / O!       # OSD 推词 / 清除
 ```
